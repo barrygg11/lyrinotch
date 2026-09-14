@@ -3,6 +3,18 @@ import XCTest
 @testable import LyrinotchCore
 
 final class AppDiagnosticsTests: XCTestCase {
+    func testFrameCountersAreExportedWithoutFillingEventBuffer() {
+        let diagnostics = AppDiagnostics()
+        diagnostics.recordDisplayWakeup()
+        diagnostics.recordOverlayPublication()
+        diagnostics.recordOverlayPublication()
+        XCTAssertEqual(diagnostics.recentEventCount, 0)
+        let text = diagnostics.recentText()
+        XCTAssertTrue(text.contains("display_timer_fires=1"))
+        XCTAssertTrue(text.contains("overlay_publications=2"))
+        XCTAssertTrue(text.contains("process_cpu_s="))
+    }
+
     func testRingBufferIsBoundedAndExportsOnlyOperationalFields() {
         let diagnostics = AppDiagnostics(capacity: 3)
         for latency in 1...5 {

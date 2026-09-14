@@ -25,10 +25,16 @@ public enum MusicAppleScript {
               set tid to (database ID of t as text)
             end try
           end if
+          set trackName to (name of t as text)
+          set trackArtist to (artist of t as text)
+          set trackAlbum to (album of t as text)
+          if tid contains sep or trackName contains sep or trackArtist contains sep or trackAlbum contains sep then
+            return "ERROR" & sep & "Unsupported separator in track metadata"
+          end if
           set sampledPosition to player position
           set sampleDate to current application's NSDate's |date|()
           set positionSampledAt to sampleDate's timeIntervalSince1970()
-          return "OK" & sep & (player state as text) & sep & tid & sep & (name of t as text) & sep & (artist of t as text) & sep & (album of t as text) & sep & (duration of t as text) & sep & (sampledPosition as text) & sep & (positionSampledAt as text)
+          return "OK" & sep & (player state as text) & sep & tid & sep & trackName & sep & trackArtist & sep & trackAlbum & sep & (duration of t as text) & sep & (sampledPosition as text) & sep & (positionSampledAt as text)
         on error errMsg
           return "ERROR" & sep & errMsg
         end try

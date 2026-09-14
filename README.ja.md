@@ -1,6 +1,6 @@
-<!-- readme-revision: 1 -->
-<!-- source-version: 1.0.1 -->
-<!-- source-build: 1 -->
+<!-- readme-revision: 2 -->
+<!-- source-version: 1.0.2 -->
+<!-- source-build: 2 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch アプリアイコン">
@@ -18,7 +18,7 @@ Spotify と Apple Music 向けに、同期歌詞を MacBook のノッチ付近�
 
 | | |
 |---|---|
-| **現在のソースバージョン** | 1.0.1 (build 1) |
+| **現在のソースバージョン** | 1.0.2 (build 2) |
 | **プラットフォーム** | macOS 14 以降。Apple Silicon 推奨 |
 | **プレイヤー** | Spotify デスクトップアプリおよび／または Music.app |
 | **インターフェース言語** | 英語、繁体字中国語、簡体字中国語、日本語、および「システムに従う（Follow System）」 |
@@ -63,6 +63,8 @@ Spotify と Apple Music 向けに、同期歌詞を MacBook のノッチ付近�
 - 一時停止中も操作項目を表示し続けるため、オーバーレイから再生を再開できます。
 
 <!-- section: lyrics -->
+
+検索結果を選ぶと、歌詞、タイムスタンプ、ソース、現在の曲との長さの差を確認できます。**歌詞を適用**を押すまで現在の歌詞は変わりません。プレビューによる追加の通信はありません。
 
 ## 歌詞、翻訳、タイミング
 
@@ -254,6 +256,8 @@ lyrinotch/
 | `supportEmail` | セキュリティ／サポート用メールの代替連絡先 |
 
 <!-- section: verification -->
+
+折りたたみ時は歌詞の切り替えと間奏カウントダウンに合わせて更新し、展開時は進捗を 20 Hz で更新します。一時停止中や非表示中は表示タイマーを停止します。ローカル診断には累積 CPU 時間、表示タイマーの発火回数、オーバーレイの更新回数が含まれます。[性能測定](docs/performance.md)を参照してください。
 
 ## 検証
 

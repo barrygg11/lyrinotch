@@ -15,10 +15,18 @@ public enum SpotifyAppleScript {
           return "STOPPED"
         end if
         try
+          set t to current track
+          set tid to (id of t as text)
+          set trackName to (name of t as text)
+          set trackArtist to (artist of t as text)
+          set trackAlbum to (album of t as text)
+          if tid contains sep or trackName contains sep or trackArtist contains sep or trackAlbum contains sep then
+            return "ERROR" & sep & "Unsupported separator in track metadata"
+          end if
           set sampledPosition to player position
           set sampleDate to current application's NSDate's |date|()
           set positionSampledAt to sampleDate's timeIntervalSince1970()
-          return "OK" & sep & (player state as text) & sep & (id of current track as text) & sep & (name of current track as text) & sep & (artist of current track as text) & sep & (album of current track as text) & sep & (duration of current track as text) & sep & (sampledPosition as text) & sep & (positionSampledAt as text)
+          return "OK" & sep & (player state as text) & sep & tid & sep & trackName & sep & trackArtist & sep & trackAlbum & sep & (duration of t as text) & sep & (sampledPosition as text) & sep & (positionSampledAt as text)
         on error errMsg
           return "ERROR" & sep & errMsg
         end try

@@ -8,6 +8,10 @@ import LyrinotchCore
 final class LyricsSearchState {
     var query = ""
     var hits: [LyricsSearchHit] = []
+    var selectedHitID: String?
+    var selectedHit: LyricsSearchHit? {
+        hits.first { $0.id == selectedHitID }
+    }
     var isSearching = false
     var error: String?
     private(set) var targetTrackKey: String?
@@ -21,6 +25,7 @@ final class LyricsSearchState {
         targetTrackKey = trackKey
         query = track.map { "\($0.artist) \($0.name)" } ?? ""
         hits = []
+        selectedHitID = nil
         error = track == nil ? L10n.t("search.no_current_track") : nil
     }
 
@@ -34,6 +39,7 @@ final class LyricsSearchState {
         targetTrackKey = trackKey
         query = track.map { "\($0.artist) \($0.name)" } ?? ""
         hits = []
+        selectedHitID = nil
         error = track == nil
             ? L10n.t("search.no_current_track")
             : L10n.t("search.track_changed")
@@ -61,6 +67,8 @@ final class LyricsSearchState {
         let generation = requestGeneration
         isSearching = true
         error = nil
+        hits = []
+        selectedHitID = nil
         task?.cancel()
         task = Task { [weak self] in
             guard let self else { return }
@@ -99,6 +107,7 @@ final class LyricsSearchState {
             isActive = false
             targetTrackKey = nil
             hits = []
+            selectedHitID = nil
             error = nil
         }
     }

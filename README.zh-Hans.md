@@ -1,6 +1,6 @@
-<!-- readme-revision: 1 -->
-<!-- source-version: 1.0.1 -->
-<!-- source-build: 1 -->
+<!-- readme-revision: 2 -->
+<!-- source-version: 1.0.2 -->
+<!-- source-build: 2 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch 应用图标">
@@ -18,7 +18,7 @@
 
 | | |
 |---|---|
-| **当前源码版本** | 1.0.1（build 1） |
+| **当前源码版本** | 1.0.2（build 2） |
 | **平台** | macOS 14+；推荐使用 Apple Silicon |
 | **播放器** | Spotify 桌面应用和／或 Music.app |
 | **界面语言** | English、繁體中文、简体中文、日本語，以及跟随系统 |
@@ -63,6 +63,8 @@
 - 暂停时仍保留控制项，因此可直接从浮层恢复播放。
 
 <!-- section: lyrics -->
+
+选择搜索结果后，可先预览歌词、时间戳、来源与歌曲时长差，再点击**应用歌词**。预览不会替换当前歌词，也不会额外请求供应商。
 
 ## 歌词、翻译与时间同步
 
@@ -254,6 +256,8 @@ lyrinotch/
 | `supportEmail` | 安全／支持邮件后备地址 |
 
 <!-- section: verification -->
+
+收起时按歌词换行与间奏倒计时安排更新，展开时进度保持 20 Hz，暂停或隐藏时停止显示计时器。本地诊断包含累计 CPU 时间、显示计时器触发次数与浮层发布次数；详见[性能测量](docs/performance.md)。
 
 ## 验证
 

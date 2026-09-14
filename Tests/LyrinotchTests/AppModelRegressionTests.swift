@@ -958,6 +958,47 @@ final class AppModelRegressionTests: XCTestCase {
     }
 
     @MainActor
+    func testApplyingSearchedLyricsHonorsCalibrationPreference() async {
+        for enabled in [false, true] {
+            let track = makeTrack(id: "consent", name: "Consent", isPlaying: true)
+            let snapshot = readySnapshot(track)
+            let store = PreferencesStore.ephemeral()
+            var preferences = store.load()
+            preferences.autoCalibrateLyricOffset = enabled
+            store.save(preferences)
+            var routeChecks = 0
+            let model = AppModel(
+                store: store,
+                trackOffsetStore: .ephemeral(),
+                tapSyncStore: .ephemeral(),
+                micCalibrationLikelyUsefulOverride: {
+                    routeChecks += 1
+                    return false // Never proceed to the real microphone in this test.
+                },
+                audioOutputRouteOverride: { .speakers },
+                rendersOverlay: false
+            )
+            defer { model.stop() }
+            model.nowPlaying = snapshot
+            model.lastTrackKey = trackKey(snapshot)
+            model.prepareLyricsSearch()
+            XCTAssertTrue(model.applyLyricsSearchHit(LyricsSearchHit(
+                id: "consent-hit", trackName: track.name, artistName: track.artist,
+                duration: track.duration, hasSynced: true, sourceLabel: "test",
+                snapshot: syncedLyrics(prefix: "consent")
+            )))
+            await model.waitForManualTimelinePersistence()
+            XCTAssertEqual(model.lyrics.selectionReason, .manuallySelected)
+            XCTAssertEqual(routeChecks, enabled ? 1 : 0)
+
+            if !enabled {
+                model.recalibrateCurrentTrackOffset()
+                XCTAssertEqual(routeChecks, 1, "Explicit manual recalibration remains available")
+            }
+        }
+    }
+
+    @MainActor
     func testManualLyricsSelectionCannotBeOverwrittenBySameTrackFetch() async {
         let fetchGate = SuspensionGate()
         let track = makeTrack(id: "manual-wins", name: "Manual Wins", isPlaying: true)

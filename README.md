@@ -1,6 +1,6 @@
-<!-- readme-revision: 1 -->
-<!-- source-version: 1.0.1 -->
-<!-- source-build: 1 -->
+<!-- readme-revision: 2 -->
+<!-- source-version: 1.0.2 -->
+<!-- source-build: 2 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch app icon">
@@ -18,7 +18,7 @@ An unofficial, third-party macOS menu-bar app that keeps synchronized lyrics clo
 
 | | |
 |---|---|
-| **Current source version** | 1.0.1 (build 1) |
+| **Current source version** | 1.0.2 (build 2) |
 | **Platform** | macOS 14+; Apple Silicon recommended |
 | **Players** | Spotify desktop app and/or Music.app |
 | **Interface languages** | English, Traditional Chinese, Simplified Chinese, Japanese, and Follow System |
@@ -63,6 +63,8 @@ The in-app version is available from **About Lyrinotch → Disclaimer**.
 - Keeps paused controls available so playback can be resumed from the overlay.
 
 <!-- section: lyrics -->
+
+Select a search result to preview its lyrics, timestamps, source, and duration difference before choosing **Apply Lyrics**. Previewing does not replace the current lyrics or make an additional provider request.
 
 ## Lyrics, translation, and timing
 
@@ -254,6 +256,8 @@ Public project, support, and update metadata is configured in `Sources/Lyrinotch
 | `supportEmail` | Security/support mail fallback |
 
 <!-- section: verification -->
+
+The overlay schedules collapsed lyric changes and interlude countdowns as needed, keeps expanded progress at 20 Hz, and stops its display timer while paused or hidden. Local diagnostics include cumulative process CPU time, display timer firings, and overlay publications; see [performance measurement](docs/performance.md).
 
 ## Verification
 

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import OSLog
 import LyrinotchCore
 
@@ -16,6 +17,31 @@ final class AppDiagnostics: @unchecked Sendable {
     private let lock = NSLock()
     private let capacity: Int
     private var events: [Event] = []
+    private let startedAt = ProcessInfo.processInfo.systemUptime
+    private let initialCPUSeconds = AppDiagnostics.processCPUSeconds()
+    private var displayWakeups = 0
+    private var overlayPublications = 0
+
+    // Counters stay in memory; don't log or allocate an event for each frame.
+    func recordDisplayWakeup() { lock.withLock { displayWakeups += 1 } }
+    func recordOverlayPublication() { lock.withLock { overlayPublications += 1 } }
+
+    var performanceText: String {
+        let counts = lock.withLock { (displayWakeups, overlayPublications) }
+        let elapsed = max(0.001, ProcessInfo.processInfo.systemUptime - startedAt)
+        let cpu = max(0, Self.processCPUSeconds() - initialCPUSeconds)
+        return String(
+            format: "Performance since launch: elapsed_s=%.1f process_cpu_s=%.3f average_cpu_percent=%.2f display_timer_fires=%d overlay_publications=%d",
+            elapsed, cpu, cpu / elapsed * 100, counts.0, counts.1
+        )
+    }
+
+    private static func processCPUSeconds() -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        return Double(usage.ru_utime.tv_sec) + Double(usage.ru_stime.tv_sec)
+            + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
+    }
     private let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "app.lyrinotch.Lyrinotch",
         category: "diagnostics"
@@ -68,12 +94,12 @@ final class AppDiagnostics: @unchecked Sendable {
 
     func recentText(limit: Int = 30) -> String {
         let snapshot = lock.withLock { Array(events.suffix(max(0, limit))) }
-        guard !snapshot.isEmpty else { return "Recent events: none" }
+        guard !snapshot.isEmpty else { return performanceText + "\nRecent events: none" }
         let formatter = ISO8601DateFormatter()
         let lines = snapshot.map {
             "\(formatter.string(from: $0.date)) [\($0.category)] \($0.detail)"
         }
-        return (["Recent events (privacy-safe, local):"] + lines).joined(separator: "\n")
+        return ([performanceText, "Recent events (privacy-safe, local):"] + lines).joined(separator: "\n")
     }
 
     private func record(category: String, detail: String) {

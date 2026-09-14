@@ -2,6 +2,8 @@ import Foundation
 
 #if canImport(SwiftUI)
 import SwiftUI
+import AppKit
+import QuartzCore
 
 /// Equalizer bars for Dynamic Island–style media chrome (usually on the trailing edge).
 public struct PlaybackActivityIndicator: View {
@@ -9,18 +11,20 @@ public struct PlaybackActivityIndicator: View {
     public var isActive: Bool
     /// Compact bars for tight island height.
     public var compact: Bool
+    public var isAnimating: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    public init(isPlaying: Bool, isActive: Bool = true, compact: Bool = false) {
+    public init(isPlaying: Bool, isActive: Bool = true, compact: Bool = false, isAnimating: Bool = true) {
         self.isPlaying = isPlaying
         self.isActive = isActive
         self.compact = compact
+        self.isAnimating = isAnimating
     }
 
     public var body: some View {
         Group {
             if isPlaying {
-                SmoothEqualizer(compact: compact, paused: reduceMotion)
+                SmoothEqualizer(compact: compact, paused: reduceMotion || !isAnimating)
             } else if isActive {
                 // Idle: short static bars so the pill keeps balance when paused mid-transition.
                 SmoothEqualizer(compact: compact, paused: true)
@@ -38,62 +42,98 @@ public struct PlaybackActivityIndicator: View {
 
 // MARK: - Smooth equalizer
 
-/// Soft, continuous bar motion (less jumpy than discrete keyframes).
-private struct SmoothEqualizer: View {
+/// The compositor animates four tiny layers without a SwiftUI TimelineView
+/// evaluating and laying out the overlay on every animation frame.
+private struct SmoothEqualizer: NSViewRepresentable {
     var compact: Bool = false
     var paused: Bool = false
 
-    private var barCount: Int { compact ? 4 : 4 }
-    private var barWidth: CGFloat { compact ? 2.0 : 2.2 }
-    private var spacing: CGFloat { compact ? 1.6 : 2.0 }
-    private var maxHeight: CGFloat { compact ? 12 : 13 }
-    private var minHeight: CGFloat { compact ? 2.5 : 3 }
+    func makeNSView(context: Context) -> EqualizerBarsView {
+        let view = EqualizerBarsView(frame: .zero)
+        view.configure(compact: compact, paused: paused)
+        return view
+    }
 
-    private let phases: [Double] = [0.0, 0.55, 0.2, 0.85]
-    private let speeds: [Double] = [1.15, 1.45, 1.05, 1.35]
+    func updateNSView(_ view: EqualizerBarsView, context: Context) {
+        view.configure(compact: compact, paused: paused)
+    }
 
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { context in
-            let t = paused ? 0 : context.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .center, spacing: spacing) {
-                ForEach(0..<barCount, id: \.self) { index in
-                    Capsule(style: .continuous)
-                        .fill(barGradient)
-                        .frame(width: barWidth, height: paused ? staticHeight(index) : height(for: index, at: t))
-                        .shadow(color: .white.opacity(0.25), radius: 1.2, y: 0)
-                }
-            }
-            .frame(width: compact ? 14 : 18, height: maxHeight, alignment: .center)
+    static func dismantleNSView(_ view: EqualizerBarsView, coordinator: ()) {
+        view.configure(compact: true, paused: true)
+    }
+}
+
+@MainActor
+final class EqualizerBarsView: NSView {
+    private(set) var bars: [CAGradientLayer] = []
+    private var configuration: (compact: Bool, paused: Bool)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        for _ in 0..<4 {
+            let bar = CAGradientLayer()
+            bar.colors = [NSColor.white.withAlphaComponent(0.98).cgColor,
+                          NSColor.white.withAlphaComponent(0.72).cgColor]
+            bar.startPoint = CGPoint(x: 0.5, y: 1)
+            bar.endPoint = CGPoint(x: 0.5, y: 0)
+            bar.masksToBounds = true
+            layer?.addSublayer(bar)
+            bars.append(bar)
         }
     }
 
-    private func staticHeight(_ index: Int) -> CGFloat {
-        let steps: [CGFloat] = [0.45, 0.9, 0.55, 0.75]
-        return minHeight + (maxHeight - minHeight) * steps[index % steps.count]
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func configure(compact: Bool, paused: Bool) {
+        if let configuration, configuration.compact == compact, configuration.paused == paused { return }
+        configuration = (compact, paused)
+        let width = compact ? 2.0 : 2.2
+        let minimum = compact ? 2.5 : 3.0
+        let maximum = compact ? 12.0 : 13.0
+        let staticLevels = [0.45, 0.9, 0.55, 0.75]
+        let speeds = [1.15, 1.45, 1.05, 1.35]
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, bar) in bars.enumerated() {
+            bar.removeAnimation(forKey: "equalizer")
+            bar.cornerRadius = width / 2
+            bar.bounds = CGRect(x: 0, y: 0, width: width,
+                                height: minimum + (maximum - minimum) * staticLevels[index])
+            if !paused {
+                let animation = CAKeyframeAnimation(keyPath: "bounds.size.height")
+                animation.values = (0...60).map { step -> Double in
+                    let phase = Double(step) / 60 * .pi * 2 + Double(index) * 0.9
+                    let mixed = sin(phase) * 0.65 + sin(phase * 2) * 0.35
+                    let normalized = (mixed + 1) / 2
+                    let eased = 0.15 + 0.85 * normalized * normalized * (3 - 2 * normalized)
+                    return minimum + (maximum - minimum) * eased
+                }
+                animation.duration = 2.6 / speeds[index]
+                animation.repeatCount = .infinity
+                animation.calculationMode = .linear
+                bar.add(animation, forKey: "equalizer")
+            }
+        }
+        CATransaction.commit()
+        needsLayout = true
     }
 
-    private var barGradient: LinearGradient {
-        LinearGradient(
-            colors: [
-                Color.white.opacity(0.98),
-                Color.white.opacity(0.72)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
-    private func height(for index: Int, at time: TimeInterval) -> CGFloat {
-        let phase = phases[index % phases.count]
-        let speed = speeds[index % speeds.count]
-        // Two layered sines → organic, non-mechanical motion.
-        let a = sin(time * speed * 2.4 * .pi + phase * .pi * 2)
-        let b = sin(time * speed * 1.3 * .pi + phase * .pi)
-        let mixed = (a * 0.65 + b * 0.35)
-        // Map [-1, 1] → [0, 1] with a gentle curve.
-        let normalized = (mixed + 1) / 2
-        let eased = 0.15 + 0.85 * (normalized * normalized * (3 - 2 * normalized))
-        return minHeight + (maxHeight - minHeight) * eased
+    override func layout() {
+        super.layout()
+        let compact = configuration?.compact ?? false
+        let width = compact ? 2.0 : 2.2
+        let spacing = compact ? 1.6 : 2.0
+        let total = 4 * width + 3 * spacing
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, bar) in bars.enumerated() {
+            bar.position = CGPoint(x: (bounds.width - total) / 2 + width / 2 + Double(index) * (width + spacing),
+                                   y: bounds.midY)
+        }
+        CATransaction.commit()
     }
 }
 

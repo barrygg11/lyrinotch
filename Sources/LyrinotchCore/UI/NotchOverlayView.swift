@@ -34,6 +34,7 @@ public struct NotchOverlayView: View {
     public var trackOffsetSeconds: Double
     /// Whether a saved automatic/manual per-track correction exists, including 0.0s.
     public var hasTrackOffset: Bool
+    public var isPresentationActive: Bool
 
     public var onToggleExpand: (() -> Void)?
     public var onPlayPause: (() -> Void)?
@@ -70,6 +71,7 @@ public struct NotchOverlayView: View {
         syncStatusText: String? = nil,
         trackOffsetSeconds: Double = 0,
         hasTrackOffset: Bool = false,
+        isPresentationActive: Bool = true,
         onToggleExpand: (() -> Void)? = nil,
         onPlayPause: (() -> Void)? = nil,
         onNext: (() -> Void)? = nil,
@@ -99,6 +101,7 @@ public struct NotchOverlayView: View {
         self.syncStatusText = syncStatusText
         self.trackOffsetSeconds = trackOffsetSeconds
         self.hasTrackOffset = hasTrackOffset
+        self.isPresentationActive = isPresentationActive
         self.onToggleExpand = onToggleExpand
         self.onPlayPause = onPlayPause
         self.onNext = onNext
@@ -393,7 +396,8 @@ public struct NotchOverlayView: View {
             PlaybackActivityIndicator(
                 isPlaying: track.isPlaying,
                 isActive: true,
-                compact: true
+                compact: true,
+                isAnimating: isPresentationActive
             )
             .frame(width: notchWingWidth, height: closedNotchHeight)
 
@@ -517,7 +521,8 @@ public struct NotchOverlayView: View {
             PlaybackActivityIndicator(
                 isPlaying: track.isPlaying,
                 isActive: showLeadingActivity,
-                compact: true
+                compact: true,
+                isAnimating: isPresentationActive && !isExpanded
             )
             .frame(width: 20, alignment: .leading)
 
@@ -1064,9 +1069,7 @@ public struct NotchOverlayView: View {
     }
 
     private func formatTime(_ seconds: TimeInterval?) -> String {
-        guard let seconds, seconds.isFinite, seconds >= 0 else { return "--:--" }
-        let total = Int(seconds.rounded(.down))
-        return String(format: "%d:%02d", total / 60, total % 60)
+        PlaybackTimeFormatter.minutesSeconds(seconds)
     }
 
     private func formatCountdown(_ seconds: Int) -> String {

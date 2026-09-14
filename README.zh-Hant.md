@@ -1,6 +1,6 @@
-<!-- readme-revision: 1 -->
-<!-- source-version: 1.0.1 -->
-<!-- source-build: 1 -->
+<!-- readme-revision: 2 -->
+<!-- source-version: 1.0.2 -->
+<!-- source-build: 2 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch app 圖示">
@@ -18,7 +18,7 @@ Lyrinotch 是一款非官方的第三方 macOS 選單列 app，可在 MacBook �
 
 | | |
 |---|---|
-| **目前原始碼版本** | 1.0.1（build 1） |
+| **目前原始碼版本** | 1.0.2（build 2） |
 | **平台** | macOS 14+；建議使用 Apple Silicon |
 | **播放器** | Spotify 桌面版 app 和／或 Music.app |
 | **介面語言** | English、繁體中文、简体中文、日本語，以及跟隨系統 |
@@ -63,6 +63,8 @@ Lyrinotch 是一款非官方的第三方 macOS 選單列 app，可在 MacBook �
 - 暫停時仍保留控制項目，方便直接從浮層恢復播放。
 
 <!-- section: lyrics -->
+
+選取搜尋結果後，可先預覽歌詞、時間戳記、來源與歌曲時長差，再按**套用歌詞**。預覽不會取代目前歌詞，也不會額外請求供應商。
 
 ## 歌詞、翻譯與時間同步
 
@@ -254,6 +256,8 @@ lyrinotch/
 | `supportEmail` | 安全性／支援郵件的備用聯絡方式 |
 
 <!-- section: verification -->
+
+收合時依歌詞換行與間奏倒數安排更新，展開時進度維持 20 Hz，暫停或隱藏時停止顯示計時器。本機診斷包含累積 CPU 時間、顯示計時器觸發次數與浮層發布次數；詳見[效能量測](docs/performance.md)。
 
 ## 驗證
 

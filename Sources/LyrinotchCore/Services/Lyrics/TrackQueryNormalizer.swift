@@ -185,12 +185,10 @@ public enum TrackQueryNormalizer {
             if !head.isEmpty { list.append(head) }
         }
         // Remove bracketed tails (half- and full-width)
-        for pattern in [#"\s*[\(（].*[\)）]\s*$"#, #"\s*[\【\[].*[\]\】]\s*$"#] {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(stripped.startIndex..., in: stripped)
-                let next = regex.stringByReplacingMatches(in: stripped, range: range, withTemplate: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !next.isEmpty { list.append(next) }
+        for (openings, closings) in [("(（", ")）"), ("[【", "]】")] {
+            if let next = removingBracketedTail(from: stripped, openings: openings, closings: closings),
+               !next.isEmpty {
+                list.append(next)
             }
         }
 
@@ -205,6 +203,16 @@ public enum TrackQueryNormalizer {
         }
 
         return unique(list)
+    }
+
+    private static func removingBracketedTail(from title: String, openings: String, closings: String) -> String? {
+        guard let last = title.last, closings.contains(last) else { return nil }
+        // Like the previous suffix pattern, stay on the final line and remove
+        // from its first opening bracket. A scan avoids regex backtracking.
+        let lineStart = title.lastIndex(where: { $0.isNewline })
+            .map { title.index(after: $0) } ?? title.startIndex
+        guard let opening = title[lineStart...].firstIndex(where: { openings.contains($0) }) else { return nil }
+        return String(title[..<opening]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func fold(_ s: String) -> String {

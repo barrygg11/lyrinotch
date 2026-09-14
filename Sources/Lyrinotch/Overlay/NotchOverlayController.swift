@@ -109,6 +109,9 @@ final class NotchOverlayController {
             panel?.orderFrontRegardless()
         } else {
             stopMonitors()
+            // Pause the independent equalizer animations as well as the
+            // AppModel display timer while the existing window is ordered out.
+            if renderer != nil { render() }
             panel?.orderOut(nil)
         }
     }
@@ -410,6 +413,7 @@ final class NotchOverlayController {
         style: OverlayPresentationStyle
     ) -> NotchOverlayContent {
         NotchOverlayContent(
+            isPresentationActive: isVisible,
             track: latestTrack,
             lines: latestLines,
             position: latestPosition,

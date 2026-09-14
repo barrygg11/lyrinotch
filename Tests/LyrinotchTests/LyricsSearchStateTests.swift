@@ -4,6 +4,51 @@ import XCTest
 
 final class LyricsSearchStateTests: XCTestCase {
     @MainActor
+    func testSelectingPreviewDoesNotReplaceCurrentLyrics() {
+        let model = AppModel(store: .ephemeral(), rendersOverlay: false)
+        let current = LyricsSnapshot(availability: .plain, plainLines: ["Current lyrics"])
+        model.lyrics = current
+        model.lyricsSearch.prepare(for: makeTrack(id: "current", name: "Current"), trackKey: "current")
+        model.lyricsSearch.hits = [makeHit(id: "candidate")]
+        model.lyricsSearch.selectedHitID = "candidate"
+        XCTAssertNotNil(model.lyricsSearch.selectedHit)
+        XCTAssertEqual(model.lyrics, current)
+        model.stop()
+    }
+
+    @MainActor
+    func testPreviewSelectionIsClearedByNewSearchTrackChangeAndClose() async {
+        let state = LyricsSearchState()
+        state.prepare(for: makeTrack(id: "old", name: "Old"), trackKey: "old")
+        let hit = makeHit(id: "preview")
+        state.hits = [hit]
+        state.selectedHitID = hit.id
+        XCTAssertEqual(state.selectedHit?.snapshot, hit.snapshot)
+        state.run(search: { _ in [hit] })
+        XCTAssertNil(state.selectedHit)
+        await waitUntil { !state.isSearching }
+        XCTAssertNil(state.selectedHitID)
+        state.selectedHitID = hit.id
+        XCTAssertNotNil(state.selectedHit)
+        state.trackDidChange(to: makeTrack(id: "new", name: "New"), trackKey: "new")
+        XCTAssertNil(state.selectedHit)
+        XCTAssertNil(state.selectedHitID)
+        state.hits = [hit]
+        state.selectedHitID = hit.id
+        state.stop()
+        XCTAssertNil(state.selectedHit)
+    }
+
+    @MainActor
+    func testPreviewDurationDifferenceRequiresValidDurations() {
+        var hit = makeHit(id: "preview")
+        XCTAssertEqual(LyricsSearchPreviewView(hit: hit, trackDuration: 170).durationDifference, 10)
+        XCTAssertNil(LyricsSearchPreviewView(hit: hit, trackDuration: nil).durationDifference)
+        hit.duration = .nan
+        XCTAssertNil(LyricsSearchPreviewView(hit: hit, trackDuration: 170).durationDifference)
+    }
+
+    @MainActor
     func testChangedQueryClearsSearchingWhenOriginalRequestFinishes() async {
         let requests = SearchRequestGate()
         let state = LyricsSearchState()

@@ -3,6 +3,8 @@ import Foundation
 /// Parses AppleScript stdout from `SpotifyAppleScript.nowPlayingScript`.
 public enum SpotifyNowPlayingParser {
     /// - Parameter raw: Trimmed stdout from osascript.
+    /// Custom serializers must reject `fieldSeparator` in metadata before joining,
+    /// as the legacy eight-field format has no escaping or version marker.
     public static func parse(_ raw: String) -> NowPlayingSnapshot {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
@@ -44,7 +46,7 @@ public enum SpotifyNowPlayingParser {
         // OK | state | id | name | artist | album | durationMs | positionSec | sampledAtEpoch
         // Keep accepting the legacy eight-field payload so older fixtures and
         // third-party executors continue to parse; only the timestamp is absent.
-        guard parts.count >= 8, parts[0] == "OK" else {
+        guard (parts.count == 8 || parts.count == 9), parts[0] == "OK" else {
             return NowPlayingSnapshot(
                 availability: .error,
                 detail: "Unrecognized AppleScript payload: \(text.prefix(120))",
@@ -59,6 +61,7 @@ public enum SpotifyNowPlayingParser {
         let album = parts[5]
         let durationMs = Double(parts[6].replacingOccurrences(of: ",", with: "."))
         let positionSec = Double(parts[7].replacingOccurrences(of: ",", with: "."))
+            .flatMap(LyricsInputLimits.validTimestamp)
         let positionSampledAt: Date? = {
             guard parts.count >= 9 else { return nil }
             let value = parts[8].replacingOccurrences(of: ",", with: ".")
@@ -67,7 +70,7 @@ public enum SpotifyNowPlayingParser {
         }()
 
         // Spotify AppleScript reports duration in milliseconds.
-        let durationSec: TimeInterval? = durationMs.map { $0 / 1000.0 }
+        let durationSec = LyricsInputLimits.validDuration(durationMs.map { $0 / 1000.0 })
 
         let isPlaying = (state == "playing")
         let track = Track(

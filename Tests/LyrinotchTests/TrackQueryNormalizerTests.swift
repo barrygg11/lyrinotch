@@ -2,6 +2,25 @@ import XCTest
 @testable import LyrinotchCore
 
 final class TrackQueryNormalizerTests: XCTestCase {
+    func testUnmatchedBracketTitlesHaveBoundedProcessingTime() {
+        for bracket in ["(", "["] {
+            let title = String(repeating: bracket, count: 20_000) + "x"
+            let start = ContinuousClock.now
+            XCTAssertEqual(TrackQueryNormalizer.primaryTitle(title), title)
+            XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+        }
+    }
+
+    func testBracketSuffixNormalizationPreservesOrdinaryTitles() {
+        for title in ["Song (Live)", "Song （Live）", "Song [Live]", "Song 【Live】", "Song (Live) (2026)", "Song (Live）", "Song [Live】"] {
+            XCTAssertEqual(TrackQueryNormalizer.primaryTitle(title), "Song")
+        }
+        XCTAssertEqual(TrackQueryNormalizer.primaryTitle("Song (Unfinished"), "Song (Unfinished")
+        XCTAssertEqual(TrackQueryNormalizer.primaryTitle("Song (Live) finale"), "Song (Live) finale")
+        XCTAssertEqual(TrackQueryNormalizer.primaryTitle("Song (Live\nFinale)"), "Song (Live\nFinale)")
+        XCTAssertEqual(TrackQueryNormalizer.primaryTitle("(Live)"), "(Live)")
+    }
+
     func testArtistVariantsStripTopicAndUnderscore() {
         let variants = TrackQueryNormalizer.artistTitleVariants(
             artist: "马也_Crabbit - Topic",

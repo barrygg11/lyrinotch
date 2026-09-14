@@ -4,6 +4,45 @@ import XCTest
 
 final class NotchOverlayRendererTests: XCTestCase {
     @MainActor
+    func testCollapsedIgnoresPollPositionButPublishesLyricsCountdownAndExpansion() {
+        var content = makeContent(position: 0, style: .notchIsland)
+        content.track.isPlaying = true
+        content.lyricsAvailability = .synced
+        content.lines = [
+            LyricLine(time: 0, text: "First"),
+            LyricLine(time: 5, text: ""),
+            LyricLine(time: 8, text: "Second")
+        ]
+        let state = NotchOverlayViewState(content: content)
+        for tick in 1..<100 {
+            content.position = Double(tick) * 0.05
+            content.track.position = content.position
+            content.track.positionSampledAt = Date()
+            state.update(content)
+        }
+        XCTAssertEqual(state.publicationCount, 0)
+        content.position = 5
+        state.update(content)
+        XCTAssertEqual(state.publicationCount, 1)
+        content.position = 6
+        state.update(content)
+        XCTAssertEqual(state.publicationCount, 2)
+        content.translationText = "Translated"
+        state.update(content)
+        XCTAssertEqual(state.publicationCount, 3)
+        content.islandMode = .expanded
+        state.update(content)
+        content.position = 6.05
+        state.update(content)
+        XCTAssertEqual(state.publicationCount, 5)
+        XCTAssertEqual(state.content.position, 6.05)
+        content.isPresentationActive = false
+        state.update(content)
+        XCTAssertEqual(state.publicationCount, 6)
+        XCTAssertFalse(state.content.isPresentationActive)
+    }
+
+    @MainActor
     func testContentUpdatesPreserveHostingViewAndRootStateIdentity() {
         let renderer = NotchOverlayRenderer(
             content: makeContent(position: 0, style: .notchIsland),

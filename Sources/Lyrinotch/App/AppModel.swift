@@ -155,8 +155,7 @@ final class AppModel {
     private let rendersOverlay: Bool
 
     private var pollTask: Task<Void, Never>?
-    /// Smooth lyric/progress UI between AppleScript polls (~50ms).
-    private var displayTickTask: Task<Void, Never>?
+    private let displayScheduler = OverlayUpdateScheduler()
     /// Non-blocking lyrics fetch so playback clock keeps advancing.
     private var lyricsFetchTask: Task<Void, Never>?
     /// User requested recalibration while synced lyrics were still being fetched.
@@ -328,24 +327,7 @@ final class AppModel {
                 try? await Task.sleep(nanoseconds: self.currentPollIntervalNs)
             }
         }
-        // Keep lyrics line + progress bar in sync with wall clock while playing,
-        // even when the next AppleScript poll is still hundreds of ms away.
-        displayTickTask = Task { [weak self] in
-            while let self, !Task.isCancelled {
-                if self.playbackClock.isPlaying, self.shouldPresentOverlay {
-                    // The visible lyric can change between the slower player
-                    // polls. Advance translation state on the same 20 Hz clock
-                    // so an old translation is never held under a new line.
-                    if self.preferences.showTranslation {
-                        self.refreshTranslationIfNeeded()
-                    }
-                    self.pushOverlay()
-                }
-                // 20 Hz keeps the visible line-change error below one typical
-                // video frame pair without continuously redrawing at 60 Hz.
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-        }
+        pushOverlay()
     }
 
     /// Active playback remains responsive; paused and idle states back off to
@@ -364,8 +346,7 @@ final class AppModel {
     func stop() {
         pollTask?.cancel()
         pollTask = nil
-        displayTickTask?.cancel()
-        displayTickTask = nil
+        displayScheduler.cancel()
         lyricsFetchTask?.cancel()
         lyricsFetchTask = nil
         cancelLocalLRCImport()
@@ -1581,6 +1562,9 @@ final class AppModel {
 
     private func pushOverlay() {
         guard rendersOverlay else { return }
+        let visible = shouldPresentOverlay
+        // Hide first so a final stale frame isn't published when entering fullscreen.
+        if !visible { overlay.setVisible(false) }
         let rawStatus = statusMessage(for: nowPlaying, lyrics: lyrics)
         // Interpolated playhead + global + saved track + session calibration.
         let rawPosition = playbackClock.position()
@@ -1638,7 +1622,23 @@ final class AppModel {
             trackOffsetSeconds: trackLyricOffsetSeconds,
             hasTrackOffset: currentTrackOffsetSource != nil
         )
-        overlay.setVisible(shouldPresentOverlay)
+        overlay.setVisible(visible)
+        let atEnd = playbackClock.duration.map { $0 > 0 && rawPosition >= $0 } ?? false
+        let delay = OverlayUpdatePolicy.nextDelay(
+            isPlaying: pollTask != nil && playbackClock.isPlaying && !atEnd,
+            isVisible: visible,
+            mode: effectiveIslandMode,
+            position: rawPosition + effectiveLyricOffset,
+            lines: displayLines,
+            availability: lyrics.availability,
+            isLoading: isFetchingLyrics
+        )
+        displayScheduler.schedule(after: delay) { [weak self] in
+            guard let self else { return }
+            AppDiagnostics.shared.recordDisplayWakeup()
+            if self.preferences.showTranslation { self.refreshTranslationIfNeeded() }
+            self.pushOverlay()
+        }
     }
 
     private func rawDisplayLines(duration: TimeInterval?) -> [LyricLine] {
@@ -2351,15 +2351,14 @@ final class AppModel {
             if applied.availability == .synced {
                 let key = self.trackKey(self.nowPlaying)
                 self.resetCalibrationEvidence(
-                    for: offsetKey,
-                    allowsRetryWhenDisabled: true
+                    for: offsetKey
                 )
                 let result = self.maybeStartAutoCalibration(
                     for: track,
                     trackKey: key,
-                    force: true
+                    force: false
                 )
-                self.presentCalibrationStartResult(result, requestedByUser: true)
+                self.presentCalibrationStartResult(result, requestedByUser: false)
             }
         }
         return true

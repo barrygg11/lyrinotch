@@ -197,10 +197,6 @@ struct TapSyncView: View {
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite else { return "--:--.-" }
-        let clamped = max(0, seconds)
-        let minutes = Int(clamped) / 60
-        let remainder = clamped - Double(minutes * 60)
-        return String(format: "%d:%04.1f", minutes, remainder)
+        PlaybackTimeFormatter.minutesSecondsAndTenths(seconds)
     }
 }

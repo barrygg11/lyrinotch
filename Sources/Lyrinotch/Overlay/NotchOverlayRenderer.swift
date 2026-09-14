@@ -6,7 +6,9 @@ import LyrinotchCore
 /// The complete set of values rendered by the overlay at one point in time.
 /// Publishing one snapshot keeps a frame update atomic and avoids triggering a
 /// separate SwiftUI invalidation for every individual field.
-struct NotchOverlayContent {
+struct NotchOverlayContent: Equatable {
+    var language = L10n.current
+    var isPresentationActive = true
     var track: Track
     var lines: [LyricLine]
     var position: TimeInterval
@@ -27,6 +29,28 @@ struct NotchOverlayContent {
     var syncStatusText: String?
     var trackOffsetSeconds: Double
     var hasTrackOffset: Bool
+
+    func rendersSameContent(as other: Self) -> Bool {
+        var lhs = self
+        var rhs = other
+        lhs.track.positionSampledAt = nil
+        rhs.track.positionSampledAt = nil
+        if islandMode == .collapsed, other.islandMode == .collapsed {
+            func timeKey(_ content: Self) -> String {
+                OverlayUpdatePolicy.collapsedTimeKey(
+                    lines: content.lines, position: content.position,
+                    availability: content.lyricsAvailability,
+                    isPlaying: content.track.isPlaying, isLoading: content.isLoadingLyrics
+                )
+            }
+            guard timeKey(self) == timeKey(other) else { return false }
+            lhs.position = 0
+            rhs.position = 0
+            lhs.track.position = nil
+            rhs.track.position = nil
+        }
+        return lhs == rhs
+    }
 }
 
 struct NotchOverlayCallbacks {
@@ -43,13 +67,17 @@ struct NotchOverlayCallbacks {
 @MainActor
 final class NotchOverlayViewState: ObservableObject {
     @Published private(set) var content: NotchOverlayContent
+    private(set) var publicationCount = 0
 
     init(content: NotchOverlayContent) {
         self.content = content
     }
 
     func update(_ content: NotchOverlayContent) {
+        guard !self.content.rendersSameContent(as: content) else { return }
         self.content = content
+        publicationCount += 1
+        AppDiagnostics.shared.recordOverlayPublication()
     }
 }
 
@@ -84,6 +112,7 @@ struct StatefulNotchOverlayView: View {
             syncStatusText: content.syncStatusText,
             trackOffsetSeconds: content.trackOffsetSeconds,
             hasTrackOffset: content.hasTrackOffset,
+            isPresentationActive: content.isPresentationActive,
             onToggleExpand: callbacks.onToggleExpand,
             onPlayPause: callbacks.onPlayPause,
             onNext: callbacks.onNext,
