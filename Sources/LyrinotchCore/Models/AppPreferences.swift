@@ -83,6 +83,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var launchAtLogin: Bool
     /// Register global hotkeys.
     public var hotKeyEnabled: Bool
+    public var hotKeyBindings: HotKeyBindings
     /// Keep the island expanded (title + progress) until collapsed again.
     public var preferExpanded: Bool
     /// Briefly expand when the track changes.
@@ -110,6 +111,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var translationTargetLanguage: String
     /// Preferred desktop player when both have a loaded track.
     public var playerSelectionPreference: PlayerSelectionPreference
+    public var overlayHoverMode: OverlayHoverMode
 
     public init(
         isOverlayVisible: Bool = true,
@@ -120,6 +122,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         verticalOffset: Double = 0,
         launchAtLogin: Bool = false,
         hotKeyEnabled: Bool = true,
+        hotKeyBindings: HotKeyBindings = .default,
         preferExpanded: Bool = false,
         expandOnTrackChange: Bool = true,
         preferredLanguage: AppLanguage = .system,
@@ -132,7 +135,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         lyricsSourcePreference: LyricsSourcePreference = .lrclibOnly,
         showTranslation: Bool = false,
         translationTargetLanguage: String = "zh-TW",
-        playerSelectionPreference: PlayerSelectionPreference = .automatic
+        playerSelectionPreference: PlayerSelectionPreference = .automatic,
+        overlayHoverMode: OverlayHoverMode = .dwell
     ) {
         self.isOverlayVisible = isOverlayVisible
         self.appearance = appearance
@@ -140,6 +144,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.verticalOffset = min(40, max(-20, verticalOffset))
         self.launchAtLogin = launchAtLogin
         self.hotKeyEnabled = hotKeyEnabled
+        self.hotKeyBindings = hotKeyBindings
         self.preferExpanded = preferExpanded
         self.expandOnTrackChange = expandOnTrackChange
         self.preferredLanguage = preferredLanguage
@@ -153,18 +158,19 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.showTranslation = showTranslation
         self.translationTargetLanguage = translationTargetLanguage
         self.playerSelectionPreference = playerSelectionPreference
+        self.overlayHoverMode = overlayHoverMode
     }
 
     public static let `default` = AppPreferences()
 
     enum CodingKeys: String, CodingKey {
         case isOverlayVisible, appearance, screenPlacement, verticalOffset
-        case launchAtLogin, hotKeyEnabled, preferExpanded, expandOnTrackChange
+        case launchAtLogin, hotKeyEnabled, hotKeyBindings, preferExpanded, expandOnTrackChange
         case preferredLanguage
         case displayTraditionalChinese, lyricOffsetSeconds, autoCalibrateLyricOffset
         case hideInFullscreen, lyricColorFromArtwork, islandExtraWidth
         case lyricsSourcePreference, showTranslation, translationTargetLanguage
-        case playerSelectionPreference
+        case playerSelectionPreference, overlayHoverMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -176,6 +182,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
             verticalOffset: try c.decodeIfPresent(Double.self, forKey: .verticalOffset) ?? 0,
             launchAtLogin: try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false,
             hotKeyEnabled: try c.decodeIfPresent(Bool.self, forKey: .hotKeyEnabled) ?? true,
+            hotKeyBindings: try c.decodeIfPresent(HotKeyBindings.self, forKey: .hotKeyBindings) ?? .default,
             preferExpanded: try c.decodeIfPresent(Bool.self, forKey: .preferExpanded) ?? false,
             expandOnTrackChange: try c.decodeIfPresent(Bool.self, forKey: .expandOnTrackChange) ?? true,
             preferredLanguage: try c.decodeIfPresent(AppLanguage.self, forKey: .preferredLanguage)
@@ -195,7 +202,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
             playerSelectionPreference: try c.decodeIfPresent(
                 PlayerSelectionPreference.self,
                 forKey: .playerSelectionPreference
-            ) ?? .automatic
+            ) ?? .automatic,
+            overlayHoverMode: try c.decodeIfPresent(OverlayHoverMode.self, forKey: .overlayHoverMode) ?? .dwell
         )
     }
 
@@ -207,6 +215,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         try c.encode(verticalOffset, forKey: .verticalOffset)
         try c.encode(launchAtLogin, forKey: .launchAtLogin)
         try c.encode(hotKeyEnabled, forKey: .hotKeyEnabled)
+        try c.encode(hotKeyBindings, forKey: .hotKeyBindings)
         try c.encode(preferExpanded, forKey: .preferExpanded)
         try c.encode(expandOnTrackChange, forKey: .expandOnTrackChange)
         try c.encode(preferredLanguage, forKey: .preferredLanguage)
@@ -220,13 +229,14 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         try c.encode(showTranslation, forKey: .showTranslation)
         try c.encode(translationTargetLanguage, forKey: .translationTargetLanguage)
         try c.encode(playerSelectionPreference, forKey: .playerSelectionPreference)
+        try c.encode(overlayHoverMode, forKey: .overlayHoverMode)
     }
 }
 
 extension OverlayAppearance: Codable {
     enum CodingKeys: String, CodingKey {
         case opacity, fontSize, showTrackTitle, showAdjacentLines, clickThrough
-        case liquidGlassOnNotch, liquidGlassOnFloating, glassVariant
+        case liquidGlassOnNotch, liquidGlassOnFloating, glassVariant, showTimingControls
         /// Legacy single switch (v6–v7).
         case surfaceStyle
     }
@@ -246,7 +256,8 @@ extension OverlayAppearance: Codable {
             clickThrough: try c.decodeIfPresent(Bool.self, forKey: .clickThrough) ?? true,
             liquidGlassOnNotch: try c.decodeIfPresent(Bool.self, forKey: .liquidGlassOnNotch) ?? legacyAllOn,
             liquidGlassOnFloating: try c.decodeIfPresent(Bool.self, forKey: .liquidGlassOnFloating) ?? legacyAllOn,
-            glassVariant: try c.decodeIfPresent(LiquidGlassVariant.self, forKey: .glassVariant) ?? .tinted
+            glassVariant: try c.decodeIfPresent(LiquidGlassVariant.self, forKey: .glassVariant) ?? .tinted,
+            showTimingControls: try c.decodeIfPresent(Bool.self, forKey: .showTimingControls) ?? false
         )
     }
 
@@ -260,5 +271,6 @@ extension OverlayAppearance: Codable {
         try c.encode(liquidGlassOnNotch, forKey: .liquidGlassOnNotch)
         try c.encode(liquidGlassOnFloating, forKey: .liquidGlassOnFloating)
         try c.encode(glassVariant, forKey: .glassVariant)
+        try c.encode(showTimingControls, forKey: .showTimingControls)
     }
 }

@@ -13,12 +13,25 @@ public enum TrackQueryNormalizer {
         var pairs: [(String, String)] = []
         var seen = Set<String>()
 
+        func append(_ a: String, _ t: String) {
+            guard !a.isEmpty, !t.isEmpty else { return }
+            let key = "\(a.lowercased())|\(t.lowercased())"
+            if seen.insert(key).inserted { pairs.append((a, t)) }
+        }
+
+        // Try different kinds of metadata before spending the request budget on
+        // every title spelling for the same raw artist.
+        append(artist.trimmingCharacters(in: .whitespacesAndNewlines), title.trimmingCharacters(in: .whitespacesAndNewlines))
+        let a = primaryArtist(artist)
+        let t = primaryTitle(title)
+        if !looksJapanese(artist), !looksJapanese(title) {
+            append(simplifiedChinese(a), simplifiedChinese(t))
+        }
+        append(a, t)
+
         for a in artists {
             for t in titles {
-                let key = "\(a.lowercased())|\(t.lowercased())"
-                if seen.insert(key).inserted {
-                    pairs.append((a, t))
-                }
+                append(a, t)
             }
         }
         return pairs
@@ -27,24 +40,21 @@ public enum TrackQueryNormalizer {
     static func freeTextQueries(artist: String, title: String) -> [String] {
         let t = primaryTitle(title)
         let a = primaryArtist(artist)
-        let aNoUS = primaryArtist(artist.replacingOccurrences(of: "_", with: " "))
         let japanese = looksJapanese(t) || looksJapanese(a)
         // Artist+title first — title-only last (same title ≠ same song).
-        var queries = [
-            "\(a) \(t)",
-            "\(aNoUS) \(t)",
-            t
-        ]
+        var queries = ["\(a) \(t)"]
         // Hans mirrors only for Chinese (not Japanese) metadata.
         if !japanese {
             let tSim = simplifiedChinese(t)
             let aSim = simplifiedChinese(a)
-            queries.insert("\(aSim) \(tSim)", at: 2)
-            queries.append(tSim)
-            if tSim != t {
-                queries.insert("\(a) \(tSim)", at: 2)
-            }
+            queries.append("\(aSim) \(tSim)")
         }
+        queries.append(t)
+        if !japanese { queries.append(simplifiedChinese(t)) }
+        // Keep full player metadata as a later fallback without starving the
+        // core-title queries above (TV subtitles can be long and source-specific).
+        queries.append("\(artist) \(title)")
+        if !japanese { queries.append("\(simplifiedChinese(artist)) \(simplifiedChinese(title))") }
         var seen = Set<String>()
         return queries.compactMap { q in
             let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -55,7 +65,15 @@ public enum TrackQueryNormalizer {
     }
 
     static func primaryArtist(_ artist: String) -> String {
-        artistVariants(artist).first ?? artist
+        var cleaned = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [" - Topic", " – Topic", " — Topic", " Topic"] {
+            if cleaned.lowercased().hasSuffix(suffix.lowercased()) {
+                cleaned = String(cleaned.dropLast(suffix.count))
+                break
+            }
+        }
+        return cleaned.replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
     static func primaryTitle(_ title: String) -> String {
@@ -136,17 +154,10 @@ public enum TrackQueryNormalizer {
 
         list.append(raw)
 
-        var cleaned = raw
-        let suffixes = [" - Topic", " - topic", " Topic", " – Topic"]
-        for s in suffixes {
-            if let r = cleaned.range(of: s, options: .caseInsensitive) {
-                cleaned = String(cleaned[..<r.lowerBound])
-            }
-        }
-        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = primaryArtist(raw)
         if !cleaned.isEmpty { list.append(cleaned) }
 
-        let noUnderscore = cleaned.replacingOccurrences(of: "_", with: "")
+        let noUnderscore = primaryArtist(raw.replacingOccurrences(of: "_", with: ""))
         if !noUnderscore.isEmpty { list.append(noUnderscore) }
 
         let spacedUnderscore = cleaned.replacingOccurrences(of: "_", with: " ")
@@ -254,6 +265,9 @@ public enum TrackQueryNormalizer {
     public static func looksJapanese(_ string: String) -> Bool {
         for u in string.unicodeScalars {
             let v = u.value
+            // The middle dot is also used between Chinese/Latin artist and
+            // title metadata; punctuation alone is not Japanese script evidence.
+            if v == 0x30FB { continue }
             if (0x3040...0x309F).contains(v) { return true } // Hiragana
             if (0x30A0...0x30FF).contains(v) { return true } // Katakana
             if (0x31F0...0x31FF).contains(v) { return true } // Katakana ext
@@ -386,7 +400,23 @@ public enum TrackQueryNormalizer {
         gotDuration: Double? = nil
     ) -> Int {
         var score = 0
-        let titleScore = titleMatchScore(want: wantTitle, candidate: gotTitle ?? "")
+        let durationClose: Bool = {
+            guard let wantDuration, wantDuration.isFinite, wantDuration > 0,
+                  let gotDuration, gotDuration.isFinite, gotDuration > 0 else {
+                return false
+            }
+            return abs(gotDuration - wantDuration) < 5
+        }()
+        var titleScore = titleMatchScore(want: wantTitle, candidate: gotTitle ?? "")
+        // Community uploads can put the performer in the title and the uploader
+        // in the artist field. Require an exact title/artist pair plus duration;
+        // do not relax short-title substring matching or replace source metadata.
+        let artistPairMatches = titleContainsExactArtistPair(
+            candidate: gotTitle ?? "", artist: wantArtist, title: wantTitle
+        )
+        if durationClose, artistPairMatches {
+            titleScore = max(titleScore, 48)
+        }
         score += titleScore // 0…50
 
         let artistOK: Bool
@@ -419,13 +449,12 @@ public enum TrackQueryNormalizer {
         // Same (or near) title, different artist: only accept with a tight duration lock.
         // Otherwise multi-source search tops “Cheng Yuan” by the wrong singer slip through.
         if !artistOK {
-            let durationClose: Bool = {
-                guard let wantDuration, wantDuration > 0, let gotDuration, gotDuration > 0 else {
-                    return false
-                }
-                return abs(gotDuration - wantDuration) < 5
-            }()
-            if titleScore >= 48, durationClose {
+            let candidate = normalizedIdentityPart(gotTitle ?? "")
+            let exactTitle = !candidate.isEmpty && (
+                candidate == normalizedIdentityPart(wantTitle)
+                || candidate == normalizedIdentityPart(primaryTitle(wantTitle))
+            )
+            if titleScore >= 48, durationClose, exactTitle || artistPairMatches {
                 // Title exact + duration lock is enough when artist metadata is messy.
             } else if titleScore < 42 {
                 score = min(score, 28)
@@ -434,6 +463,33 @@ public enum TrackQueryNormalizer {
             }
         }
         return max(0, min(100, score))
+    }
+
+    private static func titleContainsExactArtistPair(candidate: String, artist: String, title: String) -> Bool {
+        let japanese = looksJapanese(artist) || looksJapanese(title)
+        let a = normalizedIdentityPart(primaryArtist(artist), preserveJapanese: japanese)
+        let t = normalizedIdentityPart(primaryTitle(title), preserveJapanese: japanese)
+        // Keep word boundaries and all candidate suffixes: a cover/live label or
+        // an extra title word must not become an exact match after normalization.
+        let c = normalizedIdentityPart(candidate, preserveJapanese: japanese)
+        guard !a.isEmpty, !t.isEmpty else { return false }
+        func matches(_ first: String, _ second: String) -> Bool {
+            guard c.hasPrefix(first), c.hasSuffix(second), c.count > first.count + second.count else {
+                return false
+            }
+            let separator = c.dropFirst(first.count).dropLast(second.count)
+            return separator.allSatisfy { $0.isWhitespace || "-–—/|:·・".contains($0) }
+        }
+        return matches(t, a) || matches(a, t)
+    }
+
+    private static func normalizedIdentityPart(_ value: String, preserveJapanese: Bool = false) -> String {
+        let normalized = value.precomposedStringWithCompatibilityMapping
+        // Use the whole requested track's language for every part, so a Japanese
+        // artist written only in kanji is not converted separately to Chinese.
+        return (preserveJapanese ? normalized : simplifiedChinese(normalized)).lowercased()
+            .replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
     /// Minimum identity confidence to accept a non-exact multi-source hit.

@@ -21,6 +21,8 @@ public struct OverlayAppearance: Sendable, Equatable {
     public var liquidGlassOnFloating: Bool
     /// When Liquid Glass is on for a surface: clear (透明) or tinted (色調).
     public var glassVariant: LiquidGlassVariant
+    /// Keep the single-track timing toolbar visible below playback controls.
+    public var showTimingControls: Bool
 
     public init(
         opacity: Double = 0.88,
@@ -30,7 +32,8 @@ public struct OverlayAppearance: Sendable, Equatable {
         clickThrough: Bool = true,
         liquidGlassOnNotch: Bool = false,
         liquidGlassOnFloating: Bool = false,
-        glassVariant: LiquidGlassVariant = .tinted
+        glassVariant: LiquidGlassVariant = .tinted,
+        showTimingControls: Bool = false
     ) {
         self.opacity = min(1, max(0.2, opacity))
         self.fontSize = min(24, max(12, fontSize))
@@ -40,6 +43,7 @@ public struct OverlayAppearance: Sendable, Equatable {
         self.liquidGlassOnNotch = liquidGlassOnNotch
         self.liquidGlassOnFloating = liquidGlassOnFloating
         self.glassVariant = glassVariant
+        self.showTimingControls = showTimingControls
     }
 
     public static let `default` = OverlayAppearance()

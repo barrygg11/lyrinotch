@@ -24,11 +24,29 @@ enum ScreenPickerSelection: Hashable {
     }
 }
 
+/// UI mode is separate from the stored device identity. Legacy notched mode is
+/// retained until the user explicitly chooses a different placement.
+enum ScreenModeSelection: Hashable {
+    case mainDisplay, mouseCursor, fixed, preferNotched
+
+    init(_ placement: ScreenPlacement) {
+        switch placement {
+        case .mainDisplay: self = .mainDisplay
+        case .mouseCursor: self = .mouseCursor
+        case .specific: self = .fixed
+        case .preferNotched: self = .preferNotched
+        }
+    }
+}
+
 @MainActor
 struct OverlaySettingsTab: View {
     @Bindable var model: AppModel
     @State private var connectedScreens: [NSScreen] = NSScreen.screens
     @State private var macModelName: String?
+    @State private var targetDisplayID: UInt32?
+    @State private var resolutionReason: ScreenSelector.ResolutionReason = .none
+    @State private var mouseMonitor: MouseEventMonitor?
     @State private var isAdvancedLayoutExpanded = false
 
     var body: some View {
@@ -36,31 +54,39 @@ struct OverlaySettingsTab: View {
             Section(L10n.t("section.screen")) {
                 Toggle(L10n.t("toggle.show_overlay"), isOn: overlayVisibleBinding)
 
-                Picker(L10n.t("picker.screen"), selection: screenPlacementBinding) {
-                    Text(L10n.t("screen.mouse")).tag(ScreenPickerSelection.mouseCursor)
-
-                    ForEach(connectedScreens, id: \.lyrinotchDisplayID) { screen in
-                        Text(screen.lyrinotchPickerLabel(modelName: macModelName))
-                            .tag(ScreenPickerSelection.specific(displayID: screen.lyrinotchDisplayID))
-                    }
-
-                    if case .mainDisplay = model.preferences.screenPlacement {
-                        Text(L10n.t("screen.main")).tag(ScreenPickerSelection.mainDisplay)
-                    }
+                Picker(L10n.t("picker.screen_mode"), selection: screenModeBinding) {
+                    Text(L10n.t("screen.follow_main")).tag(ScreenModeSelection.mainDisplay)
+                    Text(L10n.t("screen.mouse")).tag(ScreenModeSelection.mouseCursor)
+                    Text(L10n.t("screen.fixed")).tag(ScreenModeSelection.fixed)
+                        .disabled(connectedScreens.isEmpty && screenModeBinding.wrappedValue != .fixed)
                     if case .preferNotched = model.preferences.screenPlacement {
-                        Text(L10n.t("screen.notched")).tag(ScreenPickerSelection.preferNotched)
-                    }
-                    if case .specific(let id, let name) = model.preferences.screenPlacement,
-                       !connectedScreens.contains(where: { $0.lyrinotchDisplayID == id })
-                    {
-                        let label = name.isEmpty
-                            ? L10n.t("screen.missing", "\(id)")
-                            : L10n.t("screen.missing_named", name)
-                        Text(label)
-                            .tag(ScreenPickerSelection.specific(displayID: id))
+                        Text(L10n.t("screen.notched")).tag(ScreenModeSelection.preferNotched)
                     }
                 }
-                SettingsHelpText(L10n.t("help.screen_picker"))
+
+                if case .specific = model.preferences.screenPlacement {
+                    Picker(L10n.t("picker.screen"), selection: screenPlacementBinding) {
+                        ForEach(connectedScreens, id: \.lyrinotchDisplayID) { screen in
+                            Text(screen.lyrinotchPickerLabel(modelName: macModelName))
+                                .tag(ScreenPickerSelection.specific(displayID: screen.lyrinotchDisplayID))
+                        }
+                        if case .specific(let id, let name) = model.preferences.screenPlacement,
+                           !connectedScreens.contains(where: { $0.lyrinotchDisplayID == id }) {
+                            Text(name.isEmpty
+                                 ? L10n.t("screen.missing", "\(id)")
+                                 : L10n.t("screen.missing_named", name))
+                                .tag(ScreenPickerSelection.specific(displayID: id))
+                        }
+                    }
+                    .disabled(connectedScreens.isEmpty)
+                }
+
+                if let target = connectedScreens.first(where: { $0.lyrinotchDisplayID == targetDisplayID }) {
+                    SettingsHelpText(L10n.t("screen.target", target.lyrinotchPickerLabel(modelName: macModelName)))
+                }
+                if let messageKey = resolutionReason.messageKey {
+                    SettingsHelpText(L10n.t(messageKey))
+                }
 
                 Toggle(L10n.t("toggle.hide_fullscreen"), isOn: hideInFullscreenBinding)
             }
@@ -75,6 +101,18 @@ struct OverlaySettingsTab: View {
                 SettingsHelpText(L10n.t("help.resting_mode"))
 
                 if !model.preferences.preferExpanded {
+                    Picker(L10n.t("hover.mode.label"), selection: Binding(
+                        get: { model.preferences.overlayHoverMode },
+                        set: { model.setOverlayHoverMode($0) }
+                    )) {
+                        ForEach(OverlayHoverMode.allCases, id: \.self) { mode in
+                            Text(L10n.t(mode.titleKey)).tag(mode)
+                        }
+                    }
+                    SettingsHelpText(L10n.t("hover.mode.help"))
+                }
+
+                if !model.preferences.preferExpanded {
                     Toggle(
                         L10n.t("toggle.expand_on_track_change"),
                         isOn: expandOnTrackChangeBinding
@@ -85,6 +123,10 @@ struct OverlaySettingsTab: View {
             Section(L10n.t("section.expanded_content")) {
                 Toggle(L10n.t("toggle.show_track_title"), isOn: showTrackTitleBinding)
                 Toggle(L10n.t("toggle.show_adjacent"), isOn: showAdjacentBinding)
+                Toggle(L10n.t("toggle.show_timing_controls"), isOn: Binding(
+                    get: { model.appearance.showTimingControls },
+                    set: { model.setShowTimingControls($0) }
+                ))
             }
 
             Section(L10n.t("section.interaction")) {
@@ -126,7 +168,18 @@ struct OverlaySettingsTab: View {
         .task {
             macModelName = await MacHardwareInfoProvider.shared.modelName()
         }
-        .onAppear { refreshConnectedScreens() }
+        .onAppear {
+            refreshConnectedScreens()
+            updateMouseMonitoring()
+        }
+        .onDisappear {
+            mouseMonitor?.stop()
+            mouseMonitor = nil
+        }
+        .onChange(of: model.preferences.screenPlacement) { _, _ in
+            refreshResolution()
+            updateMouseMonitoring()
+        }
         .onReceive(
             NotificationCenter.default.publisher(
                 for: NSApplication.didChangeScreenParametersNotification
@@ -145,6 +198,34 @@ struct OverlaySettingsTab: View {
         Binding(
             get: { model.preferences.isOverlayVisible },
             set: { model.setOverlayVisible($0) }
+        )
+    }
+
+    private var screenModeBinding: Binding<ScreenModeSelection> {
+        Binding(
+            get: { ScreenModeSelection(model.preferences.screenPlacement) },
+            set: { mode in
+                switch mode {
+                case .mainDisplay: model.setScreenPlacement(.mainDisplay)
+                case .mouseCursor: model.setScreenPlacement(.mouseCursor)
+                case .preferNotched: model.setScreenPlacement(.preferNotched)
+                case .fixed:
+                    guard case .specific = model.preferences.screenPlacement else {
+                        let target = ScreenSelector.resolve(
+                            for: model.preferences.screenPlacement,
+                            screens: connectedScreens,
+                            mouseLocation: NSEvent.mouseLocation
+                        ).screen
+                        if let target {
+                            model.setScreenPlacement(.specific(
+                                displayID: target.lyrinotchDisplayID,
+                                displayName: target.localizedName
+                            ))
+                        }
+                        return
+                    }
+                }
+            }
         )
     }
 
@@ -239,5 +320,29 @@ struct OverlaySettingsTab: View {
 
     private func refreshConnectedScreens() {
         connectedScreens = NSScreen.screens
+        refreshResolution()
+    }
+
+    private func refreshResolution() {
+        let result = ScreenSelector.resolve(
+            for: model.preferences.screenPlacement,
+            screens: connectedScreens,
+            mouseLocation: NSEvent.mouseLocation
+        )
+        let displayID = result.screen?.lyrinotchDisplayID
+        // Mouse events can be frequent; only redraw when the resolved display changes.
+        if targetDisplayID != displayID { targetDisplayID = displayID }
+        if resolutionReason != result.reason { resolutionReason = result.reason }
+    }
+
+    private func updateMouseMonitoring() {
+        mouseMonitor?.stop()
+        mouseMonitor = nil
+        guard model.preferences.screenPlacement == .mouseCursor else { return }
+        let monitor = MouseEventMonitor(mask: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { _ in
+            refreshResolution()
+        }
+        mouseMonitor = monitor
+        monitor.start()
     }
 }

@@ -123,6 +123,113 @@ final class LyricsSearchStateTests: XCTestCase {
         XCTAssertFalse(state.canApply(to: "song-key"))
     }
 
+    @MainActor
+    func testFiltersCombineLocallyAndClearHiddenSelection() async {
+        let state = LyricsSearchState()
+        state.prepare(for: makeTrack(id: "song", name: "Song"), trackKey: "song")
+        var plain = makeHit(id: "plain")
+        plain.hasSynced = false
+        plain.snapshot = LyricsSnapshot(availability: .plain, plainLines: ["plain line"])
+        plain.sourceLabel = "LRCLIB"
+        var synced = makeHit(id: "synced")
+        synced.sourceLabel = "NetEase"
+        var calls = 0
+        state.run(search: { _ in
+            calls += 1
+            return [plain, synced]
+        })
+        await waitUntil { !state.isSearching }
+        state.selectedHitID = plain.id
+
+        state.syncedOnly = true
+        XCTAssertEqual(state.visibleHits.map(\.id), ["synced"])
+        XCTAssertNil(state.selectedHitID)
+        XCTAssertNil(state.selectedHit)
+        XCTAssertFalse(state.canApply(plain, to: "song"))
+
+        state.sourceFilter = "LRCLIB"
+        XCTAssertTrue(state.visibleHits.isEmpty)
+        XCTAssertEqual(state.resultsState, .noMatchingFilters)
+        XCTAssertEqual(calls, 1, "Changing filters must not request the providers again")
+
+        state.clearFilters()
+        XCTAssertEqual(state.visibleHits.map(\.id), ["plain", "synced"])
+        XCTAssertEqual(state.resultsState, .results)
+        XCTAssertNil(state.selectedHitID, "Clearing filters must not restore an old selection")
+        XCTAssertEqual(calls, 1)
+    }
+
+    @MainActor
+    func testDurationSortKeepsTiesStableAndMissingOrInvalidDurationsLast() {
+        let state = LyricsSearchState()
+        state.prepare(for: makeTrack(id: "song", name: "Song"), trackKey: "song")
+        let durations: [Double?] = [nil, 183, 177, .nan, 181, -1, 180]
+        state.hits = durations.enumerated().map { index, duration in
+            var hit = makeHit(id: "hit-\(index)")
+            hit.duration = duration
+            return hit
+        }
+        state.sortOrder = .closestDuration
+        XCTAssertEqual(state.visibleHits.map(\.id), [
+            "hit-6", "hit-4", "hit-1", "hit-2", "hit-0", "hit-3", "hit-5"
+        ])
+        state.sortOrder = .providerOrder
+        XCTAssertEqual(state.visibleHits.map(\.id), [
+            "hit-0", "hit-1", "hit-2", "hit-3", "hit-4", "hit-5", "hit-6"
+        ])
+    }
+
+    @MainActor
+    func testEmptyStatesDistinguishUnsearchedNoMatchesAndFailures() async {
+        let state = LyricsSearchState()
+        state.prepare(for: makeTrack(id: "song", name: "Song"), trackKey: "song")
+        XCTAssertEqual(state.resultsState, .notStarted)
+        state.run(search: { _ in [] })
+        await waitUntil { !state.isSearching }
+        XCTAssertEqual(state.resultsState, .noResults)
+        XCTAssertNil(state.error, "An empty result set is not a request error")
+
+        state.run(search: { _ in throw URLError(.notConnectedToInternet) })
+        await waitUntil { !state.isSearching }
+        XCTAssertEqual(state.resultsState, .failed)
+        XCTAssertNotNil(state.error)
+    }
+
+    @MainActor
+    func testTrackChangeRejectsOutstandingSearchEvenWhenNewQueryIsIdentical() async {
+        let requests = SearchRequestGate()
+        let state = LyricsSearchState()
+        state.prepare(for: makeTrack(id: "old", name: "Song"), trackKey: "old")
+        let query = state.query
+        state.run(search: { await requests.results(for: $0) })
+        await requests.waitUntilStarted(query)
+        state.trackDidChange(to: makeTrack(id: "new", name: "Song"), trackKey: "new")
+        let oldHit = makeHit(id: "old-hit")
+        await requests.complete(query, with: [oldHit])
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertTrue(state.hits.isEmpty)
+        XCTAssertEqual(state.resultsState, .notStarted)
+        XCTAssertFalse(state.canApply(oldHit, to: "new"))
+    }
+
+    @MainActor
+    func testApplyRejectsHitWithReusedIDButDifferentSnapshot() {
+        let state = LyricsSearchState()
+        state.prepare(for: makeTrack(id: "song", name: "Song"), trackKey: "song")
+        let hit = makeHit(id: "same-id")
+        state.hits = [hit]
+        state.selectedHitID = hit.id
+        var staleHit = hit
+        staleHit.snapshot.lines = [LyricLine(time: 10, text: "old body")]
+        XCTAssertTrue(state.canApply(hit, to: "song"))
+        XCTAssertFalse(state.canApply(staleHit, to: "song"))
+        XCTAssertFalse(state.canApply(hit, to: "other-song"))
+        state.sourceFilter = "unrelated-source"
+        state.selectedHitID = hit.id
+        XCTAssertNil(state.selectedHit)
+        XCTAssertFalse(state.canApply(hit, to: "song"))
+    }
+
     private func makeTrack(id: String, name: String) -> Track {
         Track(
             id: id,

@@ -22,7 +22,7 @@ struct SettingsHelpText: View {
         case .secondary:
             label.foregroundStyle(.secondary)
         case .tertiary:
-            label.foregroundStyle(.tertiary)
+            label.foregroundStyle(.secondary)
         case .warning:
             label.foregroundStyle(.orange)
         case .error:
@@ -32,7 +32,7 @@ struct SettingsHelpText: View {
 
     private var label: some View {
         Text(text)
-            .font(.caption)
+            .font(.callout)
             .fixedSize(horizontal: false, vertical: true)
     }
 }

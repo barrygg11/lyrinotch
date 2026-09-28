@@ -1,6 +1,6 @@
-<!-- readme-revision: 2 -->
-<!-- source-version: 1.0.2 -->
-<!-- source-build: 2 -->
+<!-- readme-revision: 3 -->
+<!-- source-version: 1.1.0 -->
+<!-- source-build: 3 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch app icon">
@@ -18,7 +18,7 @@ An unofficial, third-party macOS menu-bar app that keeps synchronized lyrics clo
 
 | | |
 |---|---|
-| **Current source version** | 1.0.2 (build 2) |
+| **Current source version** | 1.1.0 (build 3) |
 | **Platform** | macOS 14+; Apple Silicon recommended |
 | **Players** | Spotify desktop app and/or Music.app |
 | **Interface languages** | English, Traditional Chinese, Simplified Chinese, Japanese, and Follow System |
@@ -47,13 +47,14 @@ The in-app version is available from **About Lyrinotch → Disclaimer**.
 - **Other displays:** a floating card appears below the menu bar.
 - Follow the mouse, use the main display, or pin the overlay to a specific screen.
 - Optionally hide in full screen, allow click-through behavior, adjust layout, and choose the expanded presentation mode.
+- Choose immediate hover, hover after a short dwell, or click to expand. The default waits 200 ms before expanding and 350 ms after the pointer leaves before collapsing; returning to the overlay cancels the pending collapse.
 
 ### Playback that stays out of the way
 
 - Reads title, artist, album, duration, position, artwork, and playback state through local AppleScript Automation.
 - Supports Automatic, Prefer Spotify, and Prefer Apple Music selection, with fallback when the preferred player is not playing.
-- Provides previous, play/pause, next, seek/progress, and quick lyric-timing controls from the expanded overlay.
-- Includes configurable global hotkeys and launch at login for packaged apps.
+- Keeps previous, play/pause, next, and seek/progress in the main playback area. Show or hide a separate timing-adjustment row for the current track; the app remembers that choice.
+- Record custom global hotkeys for the four existing actions, disable them individually, or restore defaults. Duplicate shortcuts and system registration failures are shown per action. Packaged apps also support launch at login.
 
 ### Appearance and accessibility
 
@@ -65,6 +66,8 @@ The in-app version is available from **About Lyrinotch → Disclaimer**.
 <!-- section: lyrics -->
 
 Select a search result to preview its lyrics, timestamps, source, and duration difference before choosing **Apply Lyrics**. Previewing does not replace the current lyrics or make an additional provider request.
+
+Filter results to synchronized lyrics or a specific source, then keep provider order or sort by the closest duration to the current track. Filtering and sorting use the results already loaded and make no additional provider requests. Empty searches and filters with no matches have distinct guidance.
 
 ## Lyrics, translation, and timing
 
@@ -83,6 +86,7 @@ Provider preferences control both automatic lookup and manual search. Lyrinotch 
 ### Recovery when synchronized lyrics are missing
 
 - Plain lyrics, too few timed lines, and a sparse playback window are reported as different states rather than one generic calibration failure.
+- When the current track has no lyrics or a lookup fails, use the offered search, retry, or LRC import actions. Plain lyrics provide a direct route to Tap Sync; unavailable actions stay hidden while playback is not ready or lyrics are loading.
 - Import an existing LRC when you trust its version.
 - Use **Tap Sync** to mark lines during one playback. Exact taps remain exact; gaps, intros, and outros are estimated from neighboring anchors and the original cadence.
 - Tap Sync drafts, undo history, source fingerprints, and generated timelines can survive restart without retaining the imported file path.

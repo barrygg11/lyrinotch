@@ -32,6 +32,9 @@ jobs:
           bash scripts/test-release-notes-checker.sh
           bash scripts/check-release-notes.sh
 
+      - name: Test resource bundle packaging
+        run: bash scripts/test-resource-bundle.sh
+
       - name: Strict concurrency build
         run: >-
           swift build

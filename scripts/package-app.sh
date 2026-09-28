@@ -47,17 +47,7 @@ done
 BIN_DIR="$(dirname "$BIN")"
 RESOURCE_BUNDLE="$BIN_DIR/Lyrinotch_Lyrinotch.bundle"
 
-install_resource_bundle() {
-  local dest="$1"
-  rm -rf "$dest"
-  cp -R "$RESOURCE_BUNDLE" "$dest"
-  if [[ ! -f "$dest/Info.plist" ]]; then
-    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string app.lyrinotch.Lyrinotch.resources" "$dest/Info.plist"
-    /usr/libexec/PlistBuddy -c "Add :CFBundleName string Lyrinotch_Lyrinotch" "$dest/Info.plist"
-    /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string BNDL" "$dest/Info.plist"
-    /usr/libexec/PlistBuddy -c "Add :CFBundleInfoDictionaryVersion string 6.0" "$dest/Info.plist"
-  fi
-}
+source "$ROOT/scripts/install-resource-bundle.sh"
 
 if [[ -d "$RESOURCE_BUNDLE" ]]; then
   echo "==> Copying SPM resource bundle (Resources + MacOS)"

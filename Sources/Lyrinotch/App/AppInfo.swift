@@ -79,18 +79,18 @@ enum AppInfo {
             || !supportEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// `CFBundleShortVersionString` (e.g. 1.0.0), with a safe default for `swift run`.
+    /// `CFBundleShortVersionString`, with a source-version fallback for `swift run`.
     static var shortVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "1.0.0"
+            ?? "1.1.0"
     }
 
     /// `CFBundleVersion` build number (always a string for display).
     static var buildNumber: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "3"
     }
 
-    /// e.g. `1.0.0 (1)` — marketing + build, standard for support tickets.
+    /// e.g. `1.1.0 (3)` — marketing + build, standard for support tickets.
     static var versionWithBuild: String {
         "\(shortVersion) (\(buildNumber))"
     }

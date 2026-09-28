@@ -49,6 +49,69 @@ private final class NetEaseURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class NetEaseLyricsClientTests: XCTestCase {
+    func testContinuesToTitleOnlyAfterTraditionalAndSimplifiedMisses() async throws {
+        let empty = Data(#"{"result":{"songs":[]}}"#.utf8)
+        let search = Data(#"{"result":{"songs":[{"id":7,"name":"凡心","artists":[{"name":"王铮亮"}],"duration":206045}]}}"#.utf8)
+        let lyrics = Data(#"{"lrc":{"lyric":"[00:01.00]測試第一行\n[00:02.00]測試第二行"}}"#.utf8)
+        NetEaseURLProtocol.router.configure { request in
+            if request.url?.path.contains("/api/song/lyric") == true { return (200, lyrics) }
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "s" }?.value
+            return (200, query == "凡心" ? search : empty)
+        }
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let snapshot = try await NetEaseLyricsClient(session: session).fetch(for: chineseTrack)
+
+        XCTAssertEqual(snapshot.availability, .synced)
+        XCTAssertEqual(NetEaseURLProtocol.router.recordedRequests.count, 4)
+    }
+
+    func testFallbackSearchesRespectConfiguredBudget() async throws {
+        for budget in [2, 5] {
+            let empty = Data(#"{"result":{"songs":[]}}"#.utf8)
+            NetEaseURLProtocol.router.configure { _ in (200, empty) }
+            let session = makeSession()
+            defer { session.invalidateAndCancel() }
+            let snapshot = try await NetEaseLyricsClient(
+                session: session, maxAutomaticSearches: budget
+            ).fetch(for: chineseTrack)
+
+            XCTAssertEqual(snapshot.availability, .notFound)
+            XCTAssertEqual(NetEaseURLProtocol.router.recordedRequests.count, budget)
+        }
+    }
+
+    func testSmartAutomaticAcceptsArtistInTitleAndPreservesProviderMetadata() async throws {
+        let search = Data(#"{"result":{"songs":[{"id":2730287036,"name":"凡心 王铮亮","artists":[{"name":"ORCA特米"}],"duration":206045}]}}"#.utf8)
+        let lyrics = Data(#"{"lrc":{"lyric":"[00:01.00]測試第一行\n[00:02.00]測試第二行"}}"#.utf8)
+        NetEaseURLProtocol.router.configure { request in
+            (200, request.url?.path.contains("/api/song/lyric") == true ? lyrics : search)
+        }
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let client = NetEaseLyricsClient(session: session)
+        let fetcher = CompositeLyricsFetcher(
+            preference: .smartAutomatic, playerSource: .spotify,
+            providerFetchOverride: { kind, track in
+                if kind == .netEase { return try await client.fetch(for: track) }
+                return LyricsSnapshot(availability: .notFound, source: kind.rawValue)
+            }
+        )
+        let snapshot = try await fetcher.fetch(for: chineseTrack)
+
+        XCTAssertEqual(snapshot.availability, .synced)
+        XCTAssertEqual(snapshot.source, "netease")
+        XCTAssertEqual(snapshot.matchedTrack?.title, "凡心 王铮亮")
+        XCTAssertEqual(snapshot.matchedTrack?.artist, "ORCA特米")
+        XCTAssertEqual(snapshot.matchedTrack?.providerID, "2730287036")
+    }
+
+    private var chineseTrack: Track {
+        Track(id: "chinese-track", name: "凡心（電視劇《凡人修仙傳》主題曲）",
+              artist: "王錚亮", album: "", duration: 206, position: 0, isPlaying: true)
+    }
+
     func testValidEmptySearchDoesNotRetryAsPOST() async throws {
         let emptySearch = Data(#"{"result":{"songs":[]}}"#.utf8)
         NetEaseURLProtocol.router.configure { _ in (200, emptySearch) }

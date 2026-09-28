@@ -958,6 +958,26 @@ final class AppModelRegressionTests: XCTestCase {
     }
 
     @MainActor
+    func testFilteredSearchHitCannotReplaceCurrentLyrics() async {
+        let track = makeTrack(id: "filtered", name: "Filtered", isPlaying: true)
+        let snapshot = readySnapshot(track)
+        let model = AppModel(store: .ephemeral(), rendersOverlay: false)
+        defer { model.stop() }
+        model.nowPlaying = snapshot
+        let original = syncedLyrics(prefix: "original")
+        model.lyrics = original
+        model.prepareLyricsSearch()
+        let hit = LyricsSearchHit(id: "hidden", trackName: track.name, artistName: track.artist,
+                                 duration: track.duration, hasSynced: true, sourceLabel: "provider-a",
+                                 snapshot: syncedLyrics(prefix: "replacement"))
+        model.lyricsSearch.hits = [hit]
+        model.lyricsSearch.sourceFilter = "provider-b"
+        XCTAssertFalse(model.applyLyricsSearchHit(hit))
+        await model.waitForManualTimelinePersistence()
+        XCTAssertEqual(model.lyrics, original)
+    }
+
+    @MainActor
     func testApplyingSearchedLyricsHonorsCalibrationPreference() async {
         for enabled in [false, true] {
             let track = makeTrack(id: "consent", name: "Consent", isPlaying: true)
@@ -982,11 +1002,13 @@ final class AppModelRegressionTests: XCTestCase {
             model.nowPlaying = snapshot
             model.lastTrackKey = trackKey(snapshot)
             model.prepareLyricsSearch()
-            XCTAssertTrue(model.applyLyricsSearchHit(LyricsSearchHit(
+            let hit = LyricsSearchHit(
                 id: "consent-hit", trackName: track.name, artistName: track.artist,
                 duration: track.duration, hasSynced: true, sourceLabel: "test",
                 snapshot: syncedLyrics(prefix: "consent")
-            )))
+            )
+            model.lyricsSearch.hits = [hit]
+            XCTAssertTrue(model.applyLyricsSearchHit(hit))
             await model.waitForManualTimelinePersistence()
             XCTAssertEqual(model.lyrics.selectionReason, .manuallySelected)
             XCTAssertEqual(routeChecks, enabled ? 1 : 0)
@@ -1027,8 +1049,7 @@ final class AppModelRegressionTests: XCTestCase {
         )
         await fetchGate.waitUntilSuspended()
 
-        model.applyLyricsSearchHit(
-            LyricsSearchHit(
+        let hit = LyricsSearchHit(
                 id: "manual-hit",
                 trackName: track.name,
                 artistName: track.artist,
@@ -1036,8 +1057,9 @@ final class AppModelRegressionTests: XCTestCase {
                 hasSynced: true,
                 sourceLabel: "manual",
                 snapshot: manualLyrics
-            )
         )
+        model.lyricsSearch.hits = [hit]
+        XCTAssertTrue(model.applyLyricsSearchHit(hit))
         let manualApplied = await waitUntil {
             model.lyrics.selectionReason == .manuallySelected
         }

@@ -45,6 +45,7 @@ public struct NotchOverlayView: View {
     /// Per-track nudge: positive = lyrics late (show later lines sooner).
     public var onNudgeTrackOffset: ((Double) -> Void)?
     public var onResetTrackOffset: (() -> Void)?
+    public var onToggleTimingControls: (() -> Void)?
 
     @State private var scrubFraction: Double?
     @State private var isScrubbing = false
@@ -79,7 +80,8 @@ public struct NotchOverlayView: View {
         onSeek: ((TimeInterval) -> Void)? = nil,
         onRefreshLyrics: (() -> Void)? = nil,
         onNudgeTrackOffset: ((Double) -> Void)? = nil,
-        onResetTrackOffset: (() -> Void)? = nil
+        onResetTrackOffset: (() -> Void)? = nil,
+        onToggleTimingControls: (() -> Void)? = nil
     ) {
         self.track = track
         self.lines = lines
@@ -110,6 +112,7 @@ public struct NotchOverlayView: View {
         self.onRefreshLyrics = onRefreshLyrics
         self.onNudgeTrackOffset = onNudgeTrackOffset
         self.onResetTrackOffset = onResetTrackOffset
+        self.onToggleTimingControls = onToggleTimingControls
     }
 
     private var isExpanded: Bool { islandMode == .expanded }
@@ -319,7 +322,9 @@ public struct NotchOverlayView: View {
     private var expandedBodyHeight: CGFloat {
         IslandVisualGeometry.expandedBodyHeight(
             showAdjacentLines: appearance.showAdjacentLines,
-            hasTranslation: hasVisibleTranslation
+            hasTranslation: hasVisibleTranslation,
+            fontSize: appearance.fontSize,
+            showTimingControls: appearance.showTimingControls
         )
     }
 
@@ -360,7 +365,7 @@ public struct NotchOverlayView: View {
                         .padding(.top, 10)
                     expandedContent
                 }
-                .frame(maxHeight: isExpanded ? expandedBodyHeight : 0, alignment: .top)
+                .frame(height: isExpanded ? expandedBodyHeight : 0, alignment: .top)
                 .opacity(isExpanded ? 1 : 0)
                 .clipped()
             }
@@ -376,9 +381,6 @@ public struct NotchOverlayView: View {
                 solidTopHeight: 0
             ))
             .contentShape(notchShape)
-            .onTapGesture {
-                if !isExpanded { onToggleExpand?() }
-            }
             .animation(spring, value: isExpanded)
             .animation(spring, value: islandWidth)
             .animation(contentSpring, value: isExpanded)
@@ -472,7 +474,7 @@ public struct NotchOverlayView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, isExpanded ? 14 : 0)
             // Match notch: keep room for adjacent lyrics + scrubber + transport.
-            .frame(maxHeight: isExpanded ? expandedBodyHeight + 8 : 0, alignment: .top)
+            .frame(height: isExpanded ? expandedBodyHeight + 20 : 0, alignment: .top)
             .opacity(isExpanded ? 1 : 0)
             .clipped()
         }
@@ -484,9 +486,6 @@ public struct NotchOverlayView: View {
             solidTopHeight: 0
         ))
         .contentShape(floatingShape)
-        .onTapGesture {
-            if !isExpanded { onToggleExpand?() }
-        }
         .animation(spring, value: isExpanded)
         .animation(spring, value: floatingWidth)
         .animation(nil, value: appearance.liquidGlassOnFloating)
@@ -683,12 +682,24 @@ public struct NotchOverlayView: View {
     private var expandedContent: some View {
         VStack(spacing: 10) {
             lyricBlock
-                // Keep lyrics in a stable slot so they never collide with the scrubber.
-                .frame(minHeight: appearance.showAdjacentLines ? 88 : 52, alignment: .center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(height: IslandVisualGeometry.expandedLyricHeight(
+                    showAdjacentLines: appearance.showAdjacentLines,
+                    hasTranslation: hasVisibleTranslation,
+                    fontSize: appearance.fontSize
+                ), alignment: .center)
+                .clipped()
 
             progressScrubber
+                .fixedSize(horizontal: false, vertical: true)
 
             transportBar
+                .fixedSize(horizontal: false, vertical: true)
+
+            if appearance.showTimingControls {
+                timingControls
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, isNotch ? 18 : 10)
         .padding(.top, isNotch ? 10 : 8)
@@ -777,7 +788,7 @@ public struct NotchOverlayView: View {
             Image(systemName: "music.quarternote.3")
                 .font(.system(size: max(22, appearance.fontSize * 1.35), weight: .semibold))
                 .foregroundStyle(.white.opacity(0.42))
-                .symbolEffect(.pulse, options: .repeating, isActive: track.isPlaying)
+                .symbolEffect(.pulse, options: .repeating, isActive: track.isPlaying && isPresentationActive)
 
             Text(L10n.t("lyrics.interlude"))
                 .font(.system(size: max(15, appearance.fontSize * 0.95), weight: .semibold))
@@ -805,95 +816,78 @@ public struct NotchOverlayView: View {
     }
 
     private var transportBar: some View {
-        // One dense row: transport · timing chips · status — no wide empty gutters.
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                transportButton(
-                    systemName: "backward.fill",
-                    label: L10n.t("overlay.previous")
-                ) { onPrevious?() }
+        HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                transportButton(systemName: "backward.fill", label: L10n.t("overlay.previous")) {
+                    onPrevious?()
+                }
                 transportButton(
                     systemName: track.isPlaying ? "pause.fill" : "play.fill",
                     label: L10n.t(track.isPlaying ? "overlay.pause" : "overlay.play"),
                     emphasized: true
                 ) { onPlayPause?() }
-                transportButton(
-                    systemName: "forward.fill",
-                    label: L10n.t("overlay.next")
-                ) { onNext?() }
-            }
-
-            // Subtle divider so clusters read as one toolbar without a void.
-            Capsule()
-                .fill(Color.white.opacity(0.10))
-                .frame(width: 1, height: 22)
-
-            // First-class sync controls — no need to open Settings mid-song.
-            HStack(spacing: 6) {
-                Button {
-                    onNudgeTrackOffset?(-0.5)
-                } label: {
-                    Text(L10n.t("island.offset_fast"))
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(Color.white.opacity(0.10)))
-                }
-                .buttonStyle(.plain)
-                .help(L10n.t("help.island_offset_fast"))
-
-                Button {
-                    onNudgeTrackOffset?(0.5)
-                } label: {
-                    Text(L10n.t("island.offset_slow"))
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.78))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(Color.white.opacity(0.10)))
-                }
-                .buttonStyle(.plain)
-                .help(L10n.t("help.island_offset_slow"))
-
-                if hasTrackOffset {
-                    Text(
-                        L10n.t(
-                            "island.track_offset",
-                            String(format: "%+.1fs", trackOffsetSeconds)
-                        )
-                    )
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.42))
-
-                    Button {
-                        onResetTrackOffset?()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.55))
-                            .frame(width: 22, height: 22)
-                            .background(Circle().fill(Color.white.opacity(0.08)))
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(L10n.t("help.island_offset_reset"))
-                    .accessibilityLabel(L10n.t("help.island_offset_reset"))
+                transportButton(systemName: "forward.fill", label: L10n.t("overlay.next")) {
+                    onNext?()
                 }
             }
 
-            Spacer(minLength: 6)
+            Spacer(minLength: 8)
 
             if let syncStatusText, !syncStatusText.isEmpty {
                 Text(syncStatusText)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.42))
+                    .foregroundStyle(.white.opacity(0.6))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .multilineTextAlignment(.trailing)
             }
+
+            Button {
+                onToggleTimingControls?()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.3")
+                    Text(L10n.t("overlay.timing_controls"))
+                    Image(systemName: appearance.showTimingControls ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(appearance.showTimingControls ? 0.95 : 0.7))
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(Capsule().fill(Color.white.opacity(appearance.showTimingControls ? 0.16 : 0.08)))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(L10n.t("overlay.timing_controls_help"))
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var timingControls: some View {
+        HStack(spacing: 10) {
+            Button(L10n.t("button.offset_minus")) { onNudgeTrackOffset?(-0.5) }
+            Button(L10n.t("button.offset_plus")) { onNudgeTrackOffset?(0.5) }
+            Spacer(minLength: 4)
+            Text(LyricTimingFormatter.description(seconds: trackOffsetSeconds))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.7))
+                .lineLimit(1)
+            Button {
+                onResetTrackOffset?()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .disabled(!hasTrackOffset)
+            .help(L10n.t("help.island_offset_reset"))
+            .accessibilityLabel(L10n.t("help.island_offset_reset"))
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(.white.opacity(0.9))
+        .buttonStyle(.plain)
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
     }
 
     /// Interactive seek bar (drag or click) with time anchors on both ends.

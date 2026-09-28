@@ -14,7 +14,8 @@ final class NotchOverlayController {
 
     private var moveMonitor: MouseEventMonitor?
     private var clickMonitor: MouseEventMonitor?
-    private var hoverOpenWork: DispatchWorkItem?
+    private var hoverTask: Task<Void, Never>?
+    private var hoverState = OverlayHoverState()
     /// Display that currently owns the panel frame. `panel.screen` can lag while
     /// the cursor has already crossed to another display, so keep the selector's
     /// resolved display identity explicitly.
@@ -52,6 +53,7 @@ final class NotchOverlayController {
     var onRefreshLyrics: (() -> Void)?
     var onNudgeTrackOffset: ((Double) -> Void)?
     var onResetTrackOffset: (() -> Void)?
+    var onToggleTimingControls: (() -> Void)?
 
     init() {
         screenObserver = NotificationCenter.default.addObserver(
@@ -61,6 +63,7 @@ final class NotchOverlayController {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.resetHoverInteraction()
                 self.refreshPresentationStyle()
                 self.reposition()
                 self.render()
@@ -74,6 +77,7 @@ final class NotchOverlayController {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.resetHoverInteraction()
                 self.reposition()
                 if self.isVisible {
                     self.panel?.orderFrontRegardless()
@@ -83,6 +87,7 @@ final class NotchOverlayController {
     }
 
     func shutdown() {
+        onHoverChanged = nil
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
         if let spaceObserver {
@@ -120,12 +125,17 @@ final class NotchOverlayController {
         appearance: OverlayAppearance,
         screenPlacement: ScreenPlacement,
         verticalOffset: Double,
-        islandExtraWidth: Double = 0
+        islandExtraWidth: Double = 0,
+        hoverMode: OverlayHoverMode = .dwell
     ) {
+        let interactionChanged = self.screenPlacement != screenPlacement || hoverState.mode != hoverMode
         self.appearance = appearance
         self.screenPlacement = screenPlacement
         self.verticalOffset = CGFloat(verticalOffset)
         self.islandExtraWidth = CGFloat(max(0, islandExtraWidth))
+        if interactionChanged {
+            resetHoverInteraction(mode: hoverMode)
+        }
         refreshPresentationStyle()
         applyMousePolicy()
         if isVisible {
@@ -152,6 +162,7 @@ final class NotchOverlayController {
         hasTrackOffset: Bool = false
     ) {
         let layoutChanged = self.islandMode != islandMode || self.expandLocked != expandLocked
+        let hadVisibleTranslation = hasVisibleTranslation
         latestTrack = track
         latestLines = lines
         latestPosition = position
@@ -171,6 +182,10 @@ final class NotchOverlayController {
             applyMousePolicy()
         }
         if isVisible {
+            if hadVisibleTranslation != hasVisibleTranslation {
+                reposition()
+                refreshMouseEventPassthrough()
+            }
             render()
         }
     }
@@ -241,7 +256,9 @@ final class NotchOverlayController {
     private func startMonitors() {
         stopMonitors()
 
-        moveMonitor = MouseEventMonitor(mask: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
+        // Mouse up must re-evaluate an exit deferred while dragging, even when
+        // the pointer remains stationary after releasing outside the island.
+        moveMonitor = MouseEventMonitor(mask: [.mouseMoved, .leftMouseDragged, .leftMouseUp]) { [weak self] _ in
             Task { @MainActor [weak self] in self?.handleMouseMove() }
         }
         moveMonitor?.start()
@@ -253,8 +270,7 @@ final class NotchOverlayController {
     }
 
     private func stopMonitors() {
-        hoverOpenWork?.cancel()
-        hoverOpenWork = nil
+        resetHoverInteraction()
         moveMonitor?.stop()
         moveMonitor = nil
         clickMonitor?.stop()
@@ -268,6 +284,7 @@ final class NotchOverlayController {
         {
             // `.mouseCursor` is dynamic: crossing displays must update both the
             // frame and notch-vs-floating presentation, not only hover hit tests.
+            resetHoverInteraction()
             refreshPresentationStyle()
             render()
             reposition()
@@ -277,17 +294,14 @@ final class NotchOverlayController {
 
         let inTarget = interactiveScreenRect(on: screen).contains(NSEvent.mouseLocation)
 
-        // Cancel any pending work — expand / collapse fire immediately on edge.
-        hoverOpenWork?.cancel()
-        hoverOpenWork = nil
-
-        if inTarget {
-            // Snap open the moment the pointer enters the island.
-            onHoverChanged?(true)
-        } else {
-            // Snap closed the moment the pointer leaves.
-            onHoverChanged?(false)
+        // A drag keeps playback controls usable while the pointer crosses the edge.
+        if NSEvent.pressedMouseButtons != 0, !inTarget { return }
+        guard hoverState.pointerIsInside != inTarget else { return }
+        hoverTask?.cancel()
+        if let expanded = hoverState.move(inside: inTarget, at: ProcessInfo.processInfo.systemUptime) {
+            onHoverChanged?(expanded)
         }
+        scheduleHoverTransition()
     }
 
     private func handleMouseDown() {
@@ -299,16 +313,36 @@ final class NotchOverlayController {
         case .collapsed:
             // Click on notch opens immediately (no dwell).
             if target.contains(loc) {
-                hoverOpenWork?.cancel()
-                hoverOpenWork = nil
-                onHoverChanged?(true)
+                hoverTask?.cancel()
+                // Clear explicit-collapse suppression before honoring a new click.
+                onHoverChanged?(false)
+                onHoverChanged?(hoverState.click(inside: true))
             }
         case .expanded:
             // Click outside collapses (unless 「維持展開」 is handled in AppModel).
             if !target.contains(loc) {
-                hoverOpenWork?.cancel()
-                hoverOpenWork = nil
-                onHoverChanged?(false)
+                hoverTask?.cancel()
+                onHoverChanged?(hoverState.click(inside: false))
+            }
+        }
+    }
+
+    private func resetHoverInteraction(mode: OverlayHoverMode? = nil) {
+        hoverTask?.cancel()
+        hoverTask = nil
+        hoverState.reset(mode: mode)
+        onHoverChanged?(false)
+    }
+
+    private func scheduleHoverTransition() {
+        guard let deadline = hoverState.deadline else { return }
+        let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+        hoverTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !Task.isCancelled, self.isVisible else { return }
+            self.hoverTask = nil
+            if let expanded = self.hoverState.consumeTransition(at: ProcessInfo.processInfo.systemUptime) {
+                self.onHoverChanged?(expanded)
             }
         }
     }
@@ -333,7 +367,9 @@ final class NotchOverlayController {
             deviceNotch: screen.lyrinotchSize,
             islandExtraWidth: islandExtraWidth,
             showAdjacentLines: appearance.showAdjacentLines,
-            hasTranslation: hasVisibleTranslation
+            hasTranslation: hasVisibleTranslation,
+            fontSize: appearance.fontSize,
+            showTimingControls: appearance.showTimingControls
         )
     }
 
@@ -345,7 +381,9 @@ final class NotchOverlayController {
             deviceNotch: screen.lyrinotchSize,
             islandExtraWidth: islandExtraWidth,
             showAdjacentLines: appearance.showAdjacentLines,
-            hasTranslation: hasVisibleTranslation
+            hasTranslation: hasVisibleTranslation,
+            fontSize: appearance.fontSize,
+            showTimingControls: appearance.showTimingControls
         )
     }
 
@@ -446,14 +484,16 @@ final class NotchOverlayController {
             onSeek: { [weak self] seconds in self?.onSeek?(seconds) },
             onRefreshLyrics: { [weak self] in self?.onRefreshLyrics?() },
             onNudgeTrackOffset: { [weak self] delta in self?.onNudgeTrackOffset?(delta) },
-            onResetTrackOffset: { [weak self] in self?.onResetTrackOffset?() }
+            onResetTrackOffset: { [weak self] in self?.onResetTrackOffset?() },
+            onToggleTimingControls: { [weak self] in self?.onToggleTimingControls?() }
         )
     }
 
     func reposition() {
         guard let panel, let screen = currentScreen() else { return }
         // Canvas is always expanded-sized and top-centered; do not animate frame on mode change.
-        panel.setFrame(windowFrame(for: screen), display: true)
+        let frame = windowFrame(for: screen)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
         positionedScreenID = Self.displayID(for: screen)
     }
 

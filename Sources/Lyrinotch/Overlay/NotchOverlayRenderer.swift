@@ -62,6 +62,7 @@ struct NotchOverlayCallbacks {
     var onRefreshLyrics: (() -> Void)?
     var onNudgeTrackOffset: ((Double) -> Void)?
     var onResetTrackOffset: (() -> Void)?
+    var onToggleTimingControls: (() -> Void)?
 }
 
 @MainActor
@@ -120,7 +121,8 @@ struct StatefulNotchOverlayView: View {
             onSeek: callbacks.onSeek,
             onRefreshLyrics: callbacks.onRefreshLyrics,
             onNudgeTrackOffset: callbacks.onNudgeTrackOffset,
-            onResetTrackOffset: callbacks.onResetTrackOffset
+            onResetTrackOffset: callbacks.onResetTrackOffset,
+            onToggleTimingControls: callbacks.onToggleTimingControls
         )
     }
 }

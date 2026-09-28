@@ -52,7 +52,42 @@ private final class MalformedDurationURLProtocol: URLProtocol, @unchecked Sendab
     override func stopLoading() {}
 }
 
+private final class TitleOnlyFallbackURLProtocol: URLProtocol, @unchecked Sendable {
+    static let counter = RequestCounter()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.counter.increment()
+        let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "q" }?.value
+        let body = Data(#"[{"id":2,"trackName":"想你时风起","artistName":"单依纯","duration":210,"syncedLyrics":"[00:01.00]測試歌詞"}]"#.utf8)
+        let found = query == "想你時風起"
+        let response = HTTPURLResponse(url: request.url!, statusCode: found ? 200 : 404,
+                                       httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: found ? body : Data())
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 final class LRCLIBRequestBudgetTests: XCTestCase {
+    func testDecoratedMetadataStillReachesTitleOnlyFallbackWithinBudget() async throws {
+        TitleOnlyFallbackURLProtocol.counter.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TitleOnlyFallbackURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let track = Track(id: "fallback", name: "想你時風起（電視劇主題曲）",
+                          artist: "單依純 - Topic", album: "原聲帶", duration: 210,
+                          position: 0, isPlaying: true)
+        let result = try await LRCLIBClient(session: session).fetch(for: track)
+
+        XCTAssertEqual(result.availability, .synced)
+        XCTAssertEqual(result.matchedTrack?.artist, "单依纯")
+        XCTAssertLessThanOrEqual(TitleOnlyFallbackURLProtocol.counter.count, 8)
+    }
+
     func testAutomaticLookupNeverExceedsRequestBudget() async throws {
         NotFoundURLProtocol.counter.reset()
         let configuration = URLSessionConfiguration.ephemeral

@@ -2,6 +2,22 @@ import LyrinotchCore
 
 @MainActor
 extension AppModel {
+    var currentPlayerStatusText: String {
+        let status: String
+        switch nowPlaying.availability {
+        case .ready:
+            status = L10n.t(nowPlaying.track.isPlaying ? "playback.playing" : "playback.paused")
+        case .playerNotRunning:
+            return L10n.t("player.status.not_running")
+        case .noTrack:
+            status = L10n.t("track.not_playing")
+        case .error:
+            status = L10n.t("player.status.error")
+        }
+        guard let source = nowPlaying.source else { return status }
+        return "\(source.displayName) · \(status)"
+    }
+
     var menuTrackTitle: String {
         switch nowPlaying.availability {
         case .ready:

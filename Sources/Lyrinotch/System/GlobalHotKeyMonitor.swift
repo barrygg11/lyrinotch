@@ -1,168 +1,171 @@
 import AppKit
 import Carbon
+import Observation
+import LyrinotchCore
 
-/// Registers global hotkeys via Carbon:
-/// - ⌘⇧L show/hide overlay
-/// - ⌘⇧E expand/collapse
-/// - ⌘⇧] lyric delay +0.5s
-/// - ⌘⇧[ lyric delay −0.5s
+enum HotKeyRegistrationState {
+    case disabled, registered, failed, invalid, suspended
+}
+
+/// The Carbon boundary keeps registration failures testable without reserving
+/// real system shortcuts in tests.
 @MainActor
+protocol GlobalHotKeyBackend {
+    func installHandler(_ handler: EventHandlerUPP, userData: UnsafeMutableRawPointer) -> EventHandlerRef?
+    func register(_ action: GlobalHotKeyAction, shortcut: HotKeyShortcut) -> EventHotKeyRef?
+    func unregister(_ reference: EventHotKeyRef)
+    func removeHandler(_ reference: EventHandlerRef)
+}
+
+@MainActor
+private struct CarbonHotKeyBackend: GlobalHotKeyBackend {
+    func installHandler(_ handler: EventHandlerUPP, userData: UnsafeMutableRawPointer) -> EventHandlerRef? {
+        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        var reference: EventHandlerRef?
+        let status = InstallEventHandler(GetApplicationEventTarget(), handler, 1, &eventType, userData, &reference)
+        return status == noErr ? reference : nil
+    }
+
+    func register(_ action: GlobalHotKeyAction, shortcut: HotKeyShortcut) -> EventHotKeyRef? {
+        var modifiers: UInt32 = 0
+        if shortcut.modifiers.contains(.command) { modifiers |= UInt32(cmdKey) }
+        if shortcut.modifiers.contains(.control) { modifiers |= UInt32(controlKey) }
+        if shortcut.modifiers.contains(.option) { modifiers |= UInt32(optionKey) }
+        if shortcut.modifiers.contains(.shift) { modifiers |= UInt32(shiftKey) }
+        var reference: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            shortcut.keyCode, modifiers,
+            EventHotKeyID(signature: OSType(0x4C595249), id: action.rawValue),
+            GetApplicationEventTarget(), 0, &reference
+        )
+        return status == noErr ? reference : nil
+    }
+
+    func unregister(_ reference: EventHotKeyRef) { UnregisterEventHotKey(reference) }
+    func removeHandler(_ reference: EventHandlerRef) { RemoveEventHandler(reference) }
+}
+
+/// Registers each enabled shortcut independently and reports its actual status.
+@MainActor
+@Observable
 final class GlobalHotKeyMonitor {
     static let shared = GlobalHotKeyMonitor()
 
-    private var visibilityHotKeyRef: EventHotKeyRef?
-    private var expandHotKeyRef: EventHotKeyRef?
-    private var delayPlusHotKeyRef: EventHotKeyRef?
-    private var delayMinusHotKeyRef: EventHotKeyRef?
-    private var handlerRef: EventHandlerRef?
+    @ObservationIgnored private let backend: any GlobalHotKeyBackend
+    @ObservationIgnored private var references: [GlobalHotKeyAction: EventHotKeyRef] = [:]
+    @ObservationIgnored private var registeredShortcuts: [GlobalHotKeyAction: HotKeyShortcut] = [:]
+    @ObservationIgnored private var handlerRef: EventHandlerRef?
+    private var states: [GlobalHotKeyAction: HotKeyRegistrationState] = [:]
+    private var bindings = HotKeyBindings.default
+    private var isRunning = false
+    private(set) var isRecordingSuspended = false
 
-    private let signature = OSType(0x4C595249) // 'LYRI'
-    private let visibilityID: UInt32 = 1
-    private let expandID: UInt32 = 2
-    private let delayPlusID: UInt32 = 3
-    private let delayMinusID: UInt32 = 4
-
-    /// ⌘⇧L — show / hide overlay.
     var onToggleVisibility: (() -> Void)?
-    /// ⌘⇧E — collapse / expand island.
     var onToggleExpand: (() -> Void)?
-    /// ⌘⇧] — lyric timeline +0.5s.
     var onLyricDelayPlus: (() -> Void)?
-    /// ⌘⇧[ — lyric timeline −0.5s.
     var onLyricDelayMinus: (() -> Void)?
 
-    private init() {}
+    init(backend: (any GlobalHotKeyBackend)? = nil) {
+        self.backend = backend ?? CarbonHotKeyBackend()
+    }
 
-    var isRegistered: Bool { visibilityHotKeyRef != nil }
+    var isRegistered: Bool {
+        let enabled = GlobalHotKeyAction.allCases.filter { bindings[$0] != nil }
+        return !enabled.isEmpty && enabled.allSatisfy { state(for: $0) == .registered }
+    }
 
-    func start() {
-        guard visibilityHotKeyRef == nil else { return }
+    func state(for action: GlobalHotKeyAction) -> HotKeyRegistrationState {
+        states[action] ?? .disabled
+    }
 
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
+    func start(bindings: HotKeyBindings? = nil) {
+        if let bindings { self.bindings = bindings }
+        isRunning = true
+        synchronize()
+    }
 
-        let userData = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-        let handler: EventHandlerUPP = { _, event, userData in
-            guard let userData, let event else { return noErr }
+    func setRecordingSuspended(_ suspended: Bool) {
+        guard isRecordingSuspended != suspended else { return }
+        isRecordingSuspended = suspended
+        synchronize()
+    }
 
-            var hkID = EventHotKeyID()
-            let err = GetEventParameter(
-                event,
-                EventParamName(kEventParamDirectObject),
-                EventParamType(typeEventHotKeyID),
-                nil,
-                MemoryLayout<EventHotKeyID>.size,
-                nil,
-                &hkID
-            )
-            guard err == noErr else { return noErr }
-            guard hkID.signature == OSType(0x4C595249) else { return noErr }
-
-            let monitorAddress = UInt(bitPattern: userData)
-            let hotKeyID = hkID.id
-            Task { @MainActor in
-                guard let pointer = UnsafeRawPointer(bitPattern: monitorAddress) else { return }
-                let monitor = Unmanaged<GlobalHotKeyMonitor>
-                    .fromOpaque(pointer)
-                    .takeUnretainedValue()
-                switch hotKeyID {
-                case 1: monitor.onToggleVisibility?()
-                case 2: monitor.onToggleExpand?()
-                case 3: monitor.onLyricDelayPlus?()
-                case 4: monitor.onLyricDelayMinus?()
-                default: break
-                }
+    private func synchronize() {
+        // Release changed, disabled or suspended keys before reserving replacements.
+        for action in GlobalHotKeyAction.allCases {
+            let shortcut = bindings[action]
+            let canRegister = isRunning && !isRecordingSuspended && shortcut.map {
+                bindings.validationError(for: $0, action: action) == nil
+            } == true
+            if !canRegister || registeredShortcuts[action] != shortcut,
+               let reference = references.removeValue(forKey: action) {
+                backend.unregister(reference)
+                registeredShortcuts[action] = nil
             }
-            return noErr
+            if !isRunning || shortcut == nil {
+                states[action] = .disabled
+            } else if isRecordingSuspended {
+                states[action] = .suspended
+            } else if !canRegister {
+                states[action] = .invalid
+            } else if references[action] == nil {
+                states[action] = .failed
+            }
         }
 
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            handler,
-            1,
-            &eventType,
-            userData,
-            &handlerRef
-        )
-
-        let modifiers = UInt32(cmdKey | shiftKey)
-
-        var visRef: EventHotKeyRef?
-        let visStatus = RegisterEventHotKey(
-            UInt32(kVK_ANSI_L),
-            modifiers,
-            EventHotKeyID(signature: signature, id: visibilityID),
-            GetApplicationEventTarget(),
-            0,
-            &visRef
-        )
-        if visStatus == noErr {
-            visibilityHotKeyRef = visRef
+        let pending = GlobalHotKeyAction.allCases.filter { states[$0] == .failed }
+        if pending.isEmpty && references.isEmpty {
+            removeHandler()
+            return
         }
-
-        var expRef: EventHotKeyRef?
-        let expStatus = RegisterEventHotKey(
-            UInt32(kVK_ANSI_E),
-            modifiers,
-            EventHotKeyID(signature: signature, id: expandID),
-            GetApplicationEventTarget(),
-            0,
-            &expRef
-        )
-        if expStatus == noErr {
-            expandHotKeyRef = expRef
+        if handlerRef == nil, !pending.isEmpty {
+            let handler: EventHandlerUPP = { _, event, userData in
+                guard let event, let userData else { return noErr }
+                var id = EventHotKeyID()
+                let status = GetEventParameter(
+                    event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                    nil, MemoryLayout<EventHotKeyID>.size, nil, &id
+                )
+                guard status == noErr, id.signature == OSType(0x4C595249) else { return noErr }
+                // Application event handlers run on the main event loop. Dispatch
+                // synchronously so recording/stop cannot leave queued raw pointers.
+                MainActor.assumeIsolated {
+                    Unmanaged<GlobalHotKeyMonitor>.fromOpaque(userData).takeUnretainedValue().handleHotKeyID(id.id)
+                }
+                return noErr
+            }
+            handlerRef = backend.installHandler(handler, userData: Unmanaged.passUnretained(self).toOpaque())
         }
-
-        var plusRef: EventHotKeyRef?
-        let plusStatus = RegisterEventHotKey(
-            UInt32(kVK_ANSI_RightBracket),
-            modifiers,
-            EventHotKeyID(signature: signature, id: delayPlusID),
-            GetApplicationEventTarget(),
-            0,
-            &plusRef
-        )
-        if plusStatus == noErr {
-            delayPlusHotKeyRef = plusRef
+        guard handlerRef != nil else { return }
+        for action in pending {
+            guard let shortcut = bindings[action] else { continue }
+            if let reference = backend.register(action, shortcut: shortcut) {
+                references[action] = reference
+                registeredShortcuts[action] = shortcut
+                states[action] = .registered
+            }
         }
+    }
 
-        var minusRef: EventHotKeyRef?
-        let minusStatus = RegisterEventHotKey(
-            UInt32(kVK_ANSI_LeftBracket),
-            modifiers,
-            EventHotKeyID(signature: signature, id: delayMinusID),
-            GetApplicationEventTarget(),
-            0,
-            &minusRef
-        )
-        if minusStatus == noErr {
-            delayMinusHotKeyRef = minusRef
+    func handleHotKeyID(_ rawValue: UInt32) {
+        guard isRunning, !isRecordingSuspended,
+              let action = GlobalHotKeyAction(rawValue: rawValue),
+              state(for: action) == .registered else { return }
+        switch action {
+        case .toggleVisibility: onToggleVisibility?()
+        case .toggleExpand: onToggleExpand?()
+        case .lyricDelayPlus: onLyricDelayPlus?()
+        case .lyricDelayMinus: onLyricDelayMinus?()
         }
     }
 
     func stop() {
-        if let visibilityHotKeyRef {
-            UnregisterEventHotKey(visibilityHotKeyRef)
-            self.visibilityHotKeyRef = nil
-        }
-        if let expandHotKeyRef {
-            UnregisterEventHotKey(expandHotKeyRef)
-            self.expandHotKeyRef = nil
-        }
-        if let delayPlusHotKeyRef {
-            UnregisterEventHotKey(delayPlusHotKeyRef)
-            self.delayPlusHotKeyRef = nil
-        }
-        if let delayMinusHotKeyRef {
-            UnregisterEventHotKey(delayMinusHotKeyRef)
-            self.delayMinusHotKeyRef = nil
-        }
-        if let handlerRef {
-            RemoveEventHandler(handlerRef)
-            self.handlerRef = nil
-        }
+        isRunning = false
+        synchronize()
     }
 
+    private func removeHandler() {
+        if let handlerRef { backend.removeHandler(handlerRef) }
+        handlerRef = nil
+    }
 }

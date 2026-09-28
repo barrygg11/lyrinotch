@@ -201,6 +201,8 @@ final class AppModel {
 
     var isOverlayVisible: Bool { preferences.isOverlayVisible }
     var appearance: OverlayAppearance { preferences.appearance }
+    var appearancePreviewArtwork: NSImage? { artworkImage }
+    var appearancePreviewAccent: Color? { artworkAccent }
 
     var effectiveIslandMode: IslandMode {
         if preferences.preferExpanded { return .expanded }
@@ -301,10 +303,18 @@ final class AppModel {
     /// Re-localize status lines after language change (hotkey monitor stays as-is).
     private func refreshLocalizedStatusTexts() {
         refreshLaunchAtLoginStatus()
-        if preferences.hotKeyEnabled {
+        refreshHotKeyStatus()
+    }
+
+    func refreshHotKeyStatus() {
+        if preferences.hotKeyEnabled && GlobalHotKeyAction.allCases.contains(where: { preferences.hotKeyBindings[$0] != nil }) {
             // Before `start()`, monitor may not be registered yet.
             if GlobalHotKeyMonitor.shared.isRegistered {
                 hotKeyStatusText = L10n.t("hotkey.on")
+            } else if GlobalHotKeyAction.allCases.contains(where: {
+                [HotKeyRegistrationState.failed, .invalid].contains(GlobalHotKeyMonitor.shared.state(for: $0))
+            }) {
+                hotKeyStatusText = L10n.t("hotkey.fail")
             } else {
                 hotKeyStatusText = L10n.t("hotkey.default")
             }
@@ -755,6 +765,21 @@ final class AppModel {
         persist()
     }
 
+    func setOverlayHoverMode(_ mode: OverlayHoverMode) {
+        guard preferences.overlayHoverMode != mode else { return }
+        preferences.overlayHoverMode = mode
+        isHoveringIsland = false
+        suppressHoverExpand = false
+        persist()
+        applyOverlayPreferences()
+        pushOverlay()
+    }
+
+    func setShowTimingControls(_ value: Bool) {
+        guard preferences.appearance.showTimingControls != value else { return }
+        mutateAppearance { $0.showTimingControls = value }
+    }
+
     /// Pulse expand / collapse for the island. Does **not** clear 「維持展開」—
     /// only `setPreferExpanded` / the dedicated toggle may change that lock.
     ///
@@ -915,6 +940,23 @@ final class AppModel {
         preferences.hotKeyEnabled = enabled
         persist()
         configureHotKey()
+    }
+
+    @discardableResult
+    func setHotKeyShortcut(_ shortcut: HotKeyShortcut?, for action: GlobalHotKeyAction) -> HotKeyValidationError? {
+        if let shortcut, let error = preferences.hotKeyBindings.validationError(for: shortcut, action: action) {
+            return error
+        }
+        guard preferences.hotKeyBindings[action] != shortcut else { return nil }
+        preferences.hotKeyBindings[action] = shortcut
+        persist()
+        configureHotKey()
+        return nil
+    }
+
+    @discardableResult
+    func resetHotKeyShortcut(for action: GlobalHotKeyAction) -> HotKeyValidationError? {
+        setHotKeyShortcut(action.defaultShortcut, for: action)
     }
 
     func toggleLaunchAtLogin() {
@@ -1527,6 +1569,10 @@ final class AppModel {
         }
         overlay.onResetTrackOffset = { [weak self] in
             self?.clearCurrentTrackAutoOffset()
+        }
+        overlay.onToggleTimingControls = { [weak self] in
+            guard let self else { return }
+            self.setShowTimingControls(!self.preferences.appearance.showTimingControls)
         }
     }
 
@@ -2312,6 +2358,7 @@ final class AppModel {
             )
             return false
         }
+        guard lyricsSearch.canApply(hit, to: currentTrackKey) else { return false }
         // A same-track automatic fetch is validated only by track key. Cancel it
         // before pinning a manual result so it cannot arrive later and overwrite
         // the user's chosen timeline.
@@ -2602,7 +2649,8 @@ final class AppModel {
             clickThrough: preferences.appearance.clickThrough,
             liquidGlassOnNotch: preferences.appearance.liquidGlassOnNotch,
             liquidGlassOnFloating: preferences.appearance.liquidGlassOnFloating,
-            glassVariant: preferences.appearance.glassVariant
+            glassVariant: preferences.appearance.glassVariant,
+            showTimingControls: preferences.appearance.showTimingControls
         )
         persist()
         applyOverlayPreferences()
@@ -2614,7 +2662,8 @@ final class AppModel {
             appearance: preferences.appearance,
             screenPlacement: preferences.screenPlacement,
             verticalOffset: preferences.verticalOffset,
-            islandExtraWidth: preferences.islandExtraWidth
+            islandExtraWidth: preferences.islandExtraWidth,
+            hoverMode: preferences.overlayHoverMode
         )
         overlay.setVisible(shouldPresentOverlay)
     }
@@ -2625,31 +2674,20 @@ final class AppModel {
 
     private func configureHotKey() {
         let monitor = GlobalHotKeyMonitor.shared
-        monitor.stop()
         if preferences.hotKeyEnabled {
-            monitor.onToggleVisibility = { [weak self] in
-                Task { @MainActor [weak self] in self?.toggleOverlay() }
-            }
-            monitor.onToggleExpand = { [weak self] in
-                Task { @MainActor [weak self] in self?.toggleExpand() }
-            }
-            monitor.onLyricDelayPlus = { [weak self] in
-                Task { @MainActor [weak self] in self?.nudgeLyricOffset(by: 0.5) }
-            }
-            monitor.onLyricDelayMinus = { [weak self] in
-                Task { @MainActor [weak self] in self?.nudgeLyricOffset(by: -0.5) }
-            }
-            monitor.start()
-            hotKeyStatusText = monitor.isRegistered
-                ? L10n.t("hotkey.on")
-                : L10n.t("hotkey.fail")
+            monitor.onToggleVisibility = { [weak self] in self?.toggleOverlay() }
+            monitor.onToggleExpand = { [weak self] in self?.toggleExpand() }
+            monitor.onLyricDelayPlus = { [weak self] in self?.nudgeLyricOffset(by: 0.5) }
+            monitor.onLyricDelayMinus = { [weak self] in self?.nudgeLyricOffset(by: -0.5) }
+            monitor.start(bindings: preferences.hotKeyBindings)
         } else {
+            monitor.stop()
             monitor.onToggleVisibility = nil
             monitor.onToggleExpand = nil
             monitor.onLyricDelayPlus = nil
             monitor.onLyricDelayMinus = nil
-            hotKeyStatusText = L10n.t("hotkey.off")
         }
+        refreshLocalizedStatusTexts()
     }
 
     private func refreshLaunchAtLoginStatus() {

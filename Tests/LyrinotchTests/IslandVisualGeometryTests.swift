@@ -6,11 +6,10 @@ final class IslandVisualGeometryTests: XCTestCase {
     private let sampleNotch = CGSize(width: 185, height: 32)
 
     func testExpandedBodyHeightAccountsForScrubberTimeRow() {
-        XCTAssertEqual(IslandVisualGeometry.expandedBodyHeight(showAdjacentLines: false), 200)
-        XCTAssertEqual(IslandVisualGeometry.expandedBodyHeight(showAdjacentLines: true), 232)
+        XCTAssertGreaterThanOrEqual(IslandVisualGeometry.expandedBodyHeight(showAdjacentLines: false), 200)
         XCTAssertGreaterThan(
-            IslandVisualGeometry.expandedBodyHeight(showAdjacentLines: true),
-            IslandVisualGeometry.expandedBodyHeight(showAdjacentLines: false)
+            IslandVisualGeometry.expandedBodyHeight(showAdjacentLines: true, fontSize: 24),
+            IslandVisualGeometry.expandedBodyHeight(showAdjacentLines: false, fontSize: 24)
         )
     }
 
@@ -21,7 +20,7 @@ final class IslandVisualGeometryTests: XCTestCase {
             hasTranslation: true
         )
 
-        XCTAssertEqual(translated - compact, 40, accuracy: 0.5)
+        XCTAssertGreaterThan(translated, compact)
     }
 
     func testNotchCollapsedWidthIncludesWingsAndExtra() {
@@ -68,10 +67,11 @@ final class IslandVisualGeometryTests: XCTestCase {
             showAdjacentLines: true
         )
         XCTAssertEqual(wide.width - zero.width, 60, accuracy: 0.5)
-        // Housing + compact expanded body (adjacent, no translation).
+        // Housing, expanded body, and the shell's bottom padding.
         XCTAssertEqual(
             zero.height,
-            IslandVisualGeometry.closedNotchHeight(deviceNotch: sampleNotch) + 232,
+            IslandVisualGeometry.closedNotchHeight(deviceNotch: sampleNotch)
+                + IslandVisualGeometry.expandedBodyHeight(showAdjacentLines: true) + 16,
             accuracy: 0.5
         )
     }
@@ -97,5 +97,20 @@ final class IslandVisualGeometryTests: XCTestCase {
     func testFloatingExpandedWidthIncludesExtra() {
         let w = IslandVisualGeometry.floatingExpandedWidth(islandExtraWidth: 30)
         XCTAssertEqual(w, 560 + 30, accuracy: 0.5)
+    }
+
+    func testLargestTypographyAndWidthFitInsidePanelInBothStyles() {
+        for presentation in [OverlayPresentationStyle.notchIsland, .floatingHUD] {
+            let visual = IslandVisualGeometry.visualSize(
+                presentation: presentation, mode: .expanded, deviceNotch: sampleNotch,
+                islandExtraWidth: 120, showAdjacentLines: true, hasTranslation: true, fontSize: 24
+            )
+            let canvas = IslandVisualGeometry.contentSize(
+                presentation: presentation, deviceNotch: sampleNotch,
+                islandExtraWidth: 120, showAdjacentLines: true, hasTranslation: true, fontSize: 24
+            )
+            XCTAssertGreaterThan(canvas.width, visual.width)
+            XCTAssertGreaterThan(canvas.height, visual.height)
+        }
     }
 }

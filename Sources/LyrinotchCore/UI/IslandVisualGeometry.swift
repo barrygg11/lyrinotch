@@ -42,10 +42,32 @@ public enum IslandVisualGeometry: Sendable {
     /// allowance instead of leaving that space empty for every track.
     public static func expandedBodyHeight(
         showAdjacentLines: Bool,
-        hasTranslation: Bool = false
+        hasTranslation: Bool = false,
+        fontSize: Double = 15,
+        showTimingControls: Bool = false
     ) -> CGFloat {
-        let base: CGFloat = showAdjacentLines ? 232 : 200
-        return base + (hasTranslation ? 40 : 0)
+        // Header (42), content padding (20), row gaps (20), scrubber (32),
+        // and transport buttons (34). The text slot must not borrow this space.
+        expandedLyricHeight(showAdjacentLines: showAdjacentLines,
+                            hasTranslation: hasTranslation, fontSize: fontSize) + 148
+            + (showTimingControls ? 44 : 0)
+    }
+
+    /// Reserve the larger of a two-line lyric stack and the three-row interlude.
+    /// The same slot is used before/after a lyric starts, keeping controls steady.
+    public static func expandedLyricHeight(
+        showAdjacentLines: Bool,
+        hasTranslation: Bool = false,
+        fontSize: Double = 15
+    ) -> CGFloat {
+        let font = CGFloat(min(24, max(12, fontSize)))
+        let primary = ceil(font * 1.08 * 1.4) * 2
+        let adjacent = showAdjacentLines ? font * 0.9 * 2 + 12 : 0
+        let translation = hasTranslation ? ceil(max(11, font * 0.72) * 1.4) * 2 + 6 : 0
+        let interlude = ceil(max(22, font * 1.35) * 1.4)
+            + ceil(max(15, font * 0.95) * 1.4)
+            + ceil(max(12, font * 0.72) * 1.4) + 20
+        return ceil(max(88, interlude, primary + adjacent + translation))
     }
 
     public static func closedNotchTotalWidth(
@@ -83,12 +105,16 @@ public enum IslandVisualGeometry: Sendable {
         deviceNotch: CGSize,
         islandExtraWidth: CGFloat,
         showAdjacentLines: Bool,
-        hasTranslation: Bool = false
+        hasTranslation: Bool = false,
+        fontSize: Double = 15,
+        showTimingControls: Bool = false
     ) -> CGSize {
         let extra = clampedExtraWidth(islandExtraWidth)
         let body = expandedBodyHeight(
             showAdjacentLines: showAdjacentLines,
-            hasTranslation: hasTranslation
+            hasTranslation: hasTranslation,
+            fontSize: fontSize,
+            showTimingControls: showTimingControls
         )
         switch presentation {
         case .notchIsland:
@@ -101,8 +127,8 @@ public enum IslandVisualGeometry: Sendable {
                 )
             case .expanded:
                 return CGSize(
-                    width: openedNotchWidth(deviceNotch: deviceNotch, islandExtraWidth: extra),
-                    height: housingH + body
+                    width: openedNotchWidth(deviceNotch: deviceNotch, islandExtraWidth: extra) + 16,
+                    height: housingH + body + 16
                 )
             }
         case .floatingHUD:
@@ -113,10 +139,10 @@ public enum IslandVisualGeometry: Sendable {
                     height: floatingTopPadding + mediaCapsuleHeight
                 )
             case .expanded:
-                // Header padding + expanded body frame (+8 matches view).
+                // The view's body frame includes its vertical padding.
                 return CGSize(
                     width: floatingExpandedWidth(islandExtraWidth: extra),
-                    height: floatingTopPadding + floatingExpandedVerticalPadding + body + 8
+                    height: floatingTopPadding + body + 20
                 )
             }
         }
@@ -128,7 +154,9 @@ public enum IslandVisualGeometry: Sendable {
         deviceNotch: CGSize,
         islandExtraWidth: CGFloat,
         showAdjacentLines: Bool,
-        hasTranslation: Bool = false
+        hasTranslation: Bool = false,
+        fontSize: Double = 15,
+        showTimingControls: Bool = false
     ) -> CGSize {
         let expanded = visualSize(
             presentation: presentation,
@@ -136,7 +164,9 @@ public enum IslandVisualGeometry: Sendable {
             deviceNotch: deviceNotch,
             islandExtraWidth: islandExtraWidth,
             showAdjacentLines: showAdjacentLines,
-            hasTranslation: hasTranslation
+            hasTranslation: hasTranslation,
+            fontSize: fontSize,
+            showTimingControls: showTimingControls
         )
         // Margin for spring morph and outer glow without resizing the NSPanel.
         let padW: CGFloat = 24
@@ -144,13 +174,13 @@ public enum IslandVisualGeometry: Sendable {
         switch presentation {
         case .notchIsland:
             return CGSize(
-                width: min(720, expanded.width + padW),
-                height: min(460, max(420, expanded.height + padH))
+                width: expanded.width + padW,
+                height: max(420, expanded.height + padH)
             )
         case .floatingHUD:
             return CGSize(
-                width: min(640, expanded.width + padW),
-                height: min(440, max(400, expanded.height + padH))
+                width: expanded.width + padW,
+                height: max(400, expanded.height + padH)
             )
         }
     }

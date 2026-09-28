@@ -7,6 +7,16 @@ struct PlayerSettingsTab: View {
 
     var body: some View {
         Form {
+            Section(L10n.t("player.status.current")) {
+                Label(model.currentPlayerStatusText, systemImage: "music.note")
+                if model.nowPlaying.availability == .ready {
+                    Text(model.menuTrackTitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+
             Section(L10n.t("player.preference.section")) {
                 Picker(
                     L10n.t("player.preference.label"),

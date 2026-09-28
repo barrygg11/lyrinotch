@@ -44,24 +44,13 @@ public struct NetEaseLyricsClient: LyricsFetching {
             return LyricsSnapshot(availability: .skipped, source: "netease")
         }
 
-        // NetEase indexes Simplified Chinese heavily — emit Hans variants too.
-        let aHans = TrackQueryNormalizer.simplifiedChinese(artist)
-        let tHans = TrackQueryNormalizer.simplifiedChinese(title)
-        let aPrimary = TrackQueryNormalizer.primaryArtist(artist)
-        let queries = uniqueNonEmpty([
-            "\(artist) \(title)",
-            "\(aHans) \(tHans)",
-            "\(aPrimary) \(title)",
-            "\(TrackQueryNormalizer.simplifiedChinese(aPrimary)) \(tHans)",
-            title,
-            tHans,
-            "\(artist) \(rawTitle)",
-            "\(aHans) \(TrackQueryNormalizer.simplifiedChinese(rawTitle))"
-        ])
+        let queries = TrackQueryNormalizer.freeTextQueries(artist: artist, title: rawTitle)
 
         var attemptedSongIDs = Set<Int>()
         var lyricRequestCount = 0
-        var searchesWithoutNewCandidate = 0
+        // Each query is a distinct fallback. Two spelling variants missing is
+        // not evidence that a later title-only search will also miss. The search
+        // and lyric request budgets below still bound the total work.
         for q in queries.prefix(maxAutomaticSearches) {
             try Task.checkCancellation()
             let songs = try await rankedSongs(
@@ -70,26 +59,18 @@ public struct NetEaseLyricsClient: LyricsFetching {
                 wantTitle: title,
                 duration: track.duration
             )
-            var foundNewCandidate = false
             let newSongs = Array(
                 songs.filter { !attemptedSongIDs.contains($0.id) }.prefix(2)
             )
             for song in newSongs {
                 guard lyricRequestCount < maxAutomaticLyricRequests else { break }
                 attemptedSongIDs.insert(song.id)
-                foundNewCandidate = true
                 lyricRequestCount += 1
                 if let snap = try await lyricSnapshot(song: song) {
                     return snap
                 }
             }
             if lyricRequestCount >= maxAutomaticLyricRequests { break }
-            if foundNewCandidate {
-                searchesWithoutNewCandidate = 0
-            } else {
-                searchesWithoutNewCandidate += 1
-                if searchesWithoutNewCandidate >= 2 { break }
-            }
         }
         return LyricsSnapshot(availability: .notFound, source: "netease", detail: "No match")
     }
@@ -382,14 +363,4 @@ public struct NetEaseLyricsClient: LyricsFetching {
         return nil
     }
 
-    private func uniqueNonEmpty(_ items: [String]) -> [String] {
-        var seen = Set<String>()
-        var out: [String] = []
-        for item in items {
-            let t = item.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty else { continue }
-            if seen.insert(t.lowercased()).inserted { out.append(t) }
-        }
-        return out
-    }
 }

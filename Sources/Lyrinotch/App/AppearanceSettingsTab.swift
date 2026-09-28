@@ -10,7 +10,10 @@ struct AppearanceSettingsTab: View {
             Section(L10n.t("section.appearance_preview")) {
                 OverlayAppearancePreview(
                     appearance: model.appearance,
-                    usesArtworkColor: model.preferences.lyricColorFromArtwork
+                    usesArtworkColor: model.preferences.lyricColorFromArtwork,
+                    artwork: model.appearancePreviewArtwork,
+                    artworkAccent: model.appearancePreviewAccent,
+                    islandExtraWidth: model.preferences.islandExtraWidth
                 )
             }
 
@@ -101,81 +104,5 @@ struct AppearanceSettingsTab: View {
             get: { model.appearance.opacity },
             set: { model.setOpacity($0) }
         )
-    }
-}
-
-private struct OverlayAppearancePreview: View {
-    let appearance: OverlayAppearance
-    let usesArtworkColor: Bool
-
-    var body: some View {
-        HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [.purple.opacity(0.85), .blue.opacity(0.65)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .frame(width: 48, height: 48)
-                .overlay {
-                    Image(systemName: "music.note")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.white)
-                }
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(L10n.t("preview.track_title"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.72))
-
-                Text(L10n.t("preview.current_lyric"))
-                    .font(.system(size: appearance.fontSize, weight: .semibold))
-                    .foregroundStyle(usesArtworkColor ? Color.cyan : Color.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.72)
-
-                Text(L10n.t("preview.next_lyric"))
-                    .font(.system(size: max(12, appearance.fontSize - 3)))
-                    .foregroundStyle(.white.opacity(0.48))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background {
-            ZStack {
-                if appearance.usesLiquidGlassAnywhere {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(.ultraThinMaterial)
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.black.opacity(glassTintOpacity))
-                } else {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.black.opacity(0.45 + appearance.opacity * 0.55))
-                }
-            }
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 0.8)
-        }
-        .frame(maxWidth: .infinity, minHeight: 84)
-        .allowsHitTesting(false)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.t("accessibility.appearance_preview"))
-    }
-
-    private var glassTintOpacity: Double {
-        switch appearance.glassVariant {
-        case .clear:
-            return appearance.opacity * 0.18
-        case .tinted:
-            return appearance.opacity * 0.5
-        }
     }
 }

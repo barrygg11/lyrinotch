@@ -138,8 +138,8 @@ public struct LRCLIBClient: LyricsFetching {
 
         let pairs = TrackQueryNormalizer.artistTitleVariants(artist: artist, title: name)
 
-        // 1) Exact `get` — spend at most five calls on the canonical metadata,
-        // its no-duration fallback, album-qualified query, and two normalized variants.
+        // 1) Exact `get`: cap this stage at three requests so the default budget
+        // also reaches structured and free-text fallbacks for decorated metadata.
         var exactQueries: [(artist: String, title: String, album: String?, duration: TimeInterval?)] = []
         if let primary = pairs.first {
             exactQueries.append(contentsOf: durationAttempts(trackDuration).prefix(2).map {
@@ -153,7 +153,7 @@ public struct LRCLIBClient: LyricsFetching {
             exactQueries.append((variant.0, variant.1, nil, durationAttempts(trackDuration)[0]))
         }
 
-        for query in exactQueries {
+        for query in exactQueries.prefix(3) {
             guard reserveRequest() else { break }
             if let record = try await getExact(
                 artist: query.artist,
@@ -189,7 +189,7 @@ public struct LRCLIBClient: LyricsFetching {
         }
 
         // 2) Structured search: artist_name + track_name (still relatively safe).
-        for (a, t) in pairs.prefix(3) {
+        for (a, t) in pairs.prefix(2) {
             guard reserveRequest() else { break }
             if let ranked = try await searchBest(
                 queryItems: [
