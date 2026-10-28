@@ -17,6 +17,7 @@ public struct ProcessResult: Sendable, Equatable {
 public enum ProcessRunnerError: Error, Sendable, LocalizedError, Equatable {
     case timedOut(seconds: TimeInterval)
     case launchFailed(String)
+    case outputTooLarge(maximumBytes: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ public enum ProcessRunnerError: Error, Sendable, LocalizedError, Equatable {
             return "Process timed out after \(String(format: "%.1f", seconds)) seconds"
         case .launchFailed(let message):
             return message
+        case .outputTooLarge(let maximumBytes):
+            return "Process output exceeds the \(maximumBytes)-byte limit"
         }
     }
 }
@@ -34,7 +37,8 @@ public enum ProcessRunner {
     public static func run(
         executableURL: URL,
         arguments: [String],
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        maximumOutputBytes: Int = 4 * 1_048_576
     ) async throws -> ProcessResult {
         let state = ProcessState()
         return try await withTaskCancellationHandler {
@@ -44,6 +48,7 @@ public enum ProcessRunner {
                         executableURL: executableURL,
                         arguments: arguments,
                         timeout: max(0.1, timeout),
+                        maximumOutputBytes: max(0, maximumOutputBytes),
                         state: state
                     ))
                 }
@@ -57,6 +62,7 @@ public enum ProcessRunner {
         executableURL: URL,
         arguments: [String],
         timeout: TimeInterval,
+        maximumOutputBytes: Int,
         state: ProcessState
     ) -> Result<ProcessResult, Error> {
         if state.isCancelled {
@@ -79,27 +85,27 @@ public enum ProcessRunner {
         }
         state.install(process)
 
-        let stdout = PipeBuffer()
-        let stderr = PipeBuffer()
+        let output = ProcessOutputBuffer(maximumBytes: maximumOutputBytes)
         let readers = DispatchGroup()
         readers.enter()
         DispatchQueue.global(qos: .utility).async {
-            stdout.replace(with: stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+            output.drain(stdoutPipe.fileHandleForReading, isStandardError: false)
             readers.leave()
         }
         readers.enter()
         DispatchQueue.global(qos: .utility).async {
-            stderr.replace(with: stderrPipe.fileHandleForReading.readDataToEndOfFile())
+            output.drain(stderrPipe.fileHandleForReading, isStandardError: true)
             readers.leave()
         }
 
         let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning, Date() < deadline, !state.isCancelled {
+        while process.isRunning, Date() < deadline, !state.isCancelled,
+              !output.exceededLimit, !output.readFailed {
             Thread.sleep(forTimeInterval: 0.02)
         }
 
         let cancelled = state.isCancelled
-        let timedOut = process.isRunning && !cancelled
+        let timedOut = process.isRunning && !cancelled && !output.exceededLimit && !output.readFailed
         if process.isRunning {
             process.terminate()
             let terminationDeadline = Date().addingTimeInterval(0.5)
@@ -124,14 +130,20 @@ public enum ProcessRunner {
         if cancelled {
             return .failure(CancellationError())
         }
+        if output.exceededLimit {
+            return .failure(ProcessRunnerError.outputTooLarge(maximumBytes: maximumOutputBytes))
+        }
+        if output.readFailed {
+            return .failure(ProcessRunnerError.launchFailed("Could not read process output"))
+        }
         if timedOut {
             return .failure(ProcessRunnerError.timedOut(seconds: timeout))
         }
 
         return .success(ProcessResult(
             exitCode: process.terminationStatus,
-            stdout: stdout.string,
-            stderr: stderr.string
+            stdout: output.standardOutput,
+            stderr: output.standardError
         ))
     }
 }
@@ -170,15 +182,44 @@ private final class ProcessState: @unchecked Sendable {
     }
 }
 
-private final class PipeBuffer: @unchecked Sendable {
+private final class ProcessOutputBuffer: @unchecked Sendable {
     private let lock = NSLock()
-    private var data = Data()
+    private let maximumBytes: Int
+    private var stdout = Data()
+    private var stderr = Data()
+    private var overflowed = false
+    private var failed = false
 
-    func replace(with data: Data) {
-        lock.withLock { self.data = data }
+    init(maximumBytes: Int) {
+        self.maximumBytes = maximumBytes
     }
 
-    var string: String {
-        lock.withLock { String(data: data, encoding: .utf8) ?? "" }
+    func drain(_ handle: FileHandle, isStandardError: Bool) {
+        // Keep draining after overflow until termination, so neither pipe can
+        // block the child. Never retain more than the combined byte budget.
+        while true {
+            let data: Data
+            do {
+                data = try handle.read(upToCount: 4_096) ?? Data()
+            } catch {
+                lock.withLock { failed = true }
+                return
+            }
+            guard !data.isEmpty else { return }
+            lock.withLock {
+                let remaining = maximumBytes - stdout.count - stderr.count
+                if isStandardError {
+                    stderr.append(data.prefix(remaining))
+                } else {
+                    stdout.append(data.prefix(remaining))
+                }
+                if data.count > remaining { overflowed = true }
+            }
+        }
     }
+
+    var exceededLimit: Bool { lock.withLock { overflowed } }
+    var readFailed: Bool { lock.withLock { failed } }
+    var standardOutput: String { lock.withLock { String(data: stdout, encoding: .utf8) ?? "" } }
+    var standardError: String { lock.withLock { String(data: stderr, encoding: .utf8) ?? "" } }
 }

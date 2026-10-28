@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import ImageIO
 
@@ -96,26 +97,42 @@ public actor ArtworkService {
                 .resolvingSymlinksInPath()
             let resolvedParent = url.deletingLastPathComponent()
                 .resolvingSymlinksInPath()
-            let isAllowedTemporaryParent = resolvedParent == temporaryDirectory
+            // Compare canonical paths; URL equality also includes a directory
+            // hint that can differ for the TemporaryItems parent.
+            let isAllowedTemporaryParent = resolvedParent.path == temporaryDirectory.path
                 || (resolvedParent.lastPathComponent == "TemporaryItems"
-                    && resolvedParent.deletingLastPathComponent() == temporaryDirectory)
+                    && resolvedParent.deletingLastPathComponent().path == temporaryDirectory.path)
             guard isAllowedTemporaryParent,
                   url.lastPathComponent.hasPrefix("lyrinotch-music-art-"),
                   url.pathExtension == "img"
             else { return nil }
-            defer { try? FileManager.default.removeItem(at: url) }
-            let values = try url.resourceValues(forKeys: [
-                .fileSizeKey,
-                .isRegularFileKey,
-                .isSymbolicLinkKey
-            ])
-            guard values.isRegularFile == true,
-                  values.isSymbolicLink != true,
-                  let fileSize = values.fileSize,
-                  fileSize > 0,
-                  fileSize <= maximumArtworkBytes
+            // Bind the parent and leaf to descriptors. O_NONBLOCK prevents a
+            // substituted FIFO from blocking before fstat can reject it.
+            // Only directory traversal is needed; TemporaryItems may prohibit
+            // listing while permitting access to this known child.
+            let parent = open(resolvedParent.path, O_SEARCH | O_NOFOLLOW | O_CLOEXEC)
+            guard parent >= 0 else { return nil }
+            defer { close(parent) }
+            let descriptor = openat(parent, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard descriptor >= 0 else { return nil }
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            defer { try? handle.close() }
+            var info = stat()
+            guard fstat(descriptor, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG,
+                  info.st_uid == getuid(), info.st_nlink == 1
             else { return nil }
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            defer {
+                // Do not remove a different entry substituted during reading.
+                var current = stat()
+                if fstatat(parent, url.lastPathComponent, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                   current.st_dev == info.st_dev, current.st_ino == info.st_ino {
+                    _ = unlinkat(parent, url.lastPathComponent, 0)
+                }
+            }
+            guard info.st_size > 0, info.st_size <= maximumArtworkBytes else { return nil }
+            let (readLimit, overflow) = maximumArtworkBytes.addingReportingOverflow(1)
+            let data = try handle.read(upToCount: overflow ? maximumArtworkBytes : readLimit) ?? Data()
             guard data.count <= maximumArtworkBytes else { return nil }
             return validatedImage(from: data)
         } catch {
@@ -128,6 +145,7 @@ public actor ArtworkService {
     /// bitmap later when artwork colors are sampled.
     private func validatedImage(from data: Data) -> Data? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) == 1,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
                 as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,

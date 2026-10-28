@@ -51,7 +51,9 @@ enum UpdateInstallerHelper {
         guard let pidRaw = options["--parent-pid"], let parentPID = Int32(pidRaw), parentPID > 1,
               let incomingRaw = options["--incoming-app"],
               let destinationRaw = options["--destination-app"],
-              let cleanupRaw = options["--cleanup-directory"]
+              let cleanupRaw = options["--cleanup-directory"],
+              let expectedVersion = options["--expected-version"], !expectedVersion.isEmpty,
+              let expectedTeamID = AppInfo.expectedUpdateTeamIdentifier
         else {
             report("Update helper received incomplete arguments.", cleanup: nil)
             return true
@@ -75,7 +77,15 @@ enum UpdateInstallerHelper {
             return true
         }
 
-        let outcome = apply(incoming: incoming, destination: destination, cleanup: cleanup)
+        let outcome = apply(
+            incoming: incoming, destination: destination, cleanup: cleanup,
+            validateIncoming: { url in
+                UpdateChecker.validateStagedAppResources(url)
+                    ?? UpdateAppValidator.validationError(
+                        at: url, expectedVersion: expectedVersion, expectedTeamID: expectedTeamID
+                    )
+            }
+        )
         if let detail = outcome.detail {
             // `report` writes into the staging directory only when it still exists.
             // This also makes a cleanup warning persistent instead of stderr-only.
@@ -129,8 +139,19 @@ enum UpdateInstallerHelper {
         destination: URL,
         cleanup: URL,
         operations: any UpdateInstallerOperating = LiveUpdateInstallerOperations(),
-        backupURL: URL? = nil
+        backupURL: URL? = nil,
+        validateIncoming: (URL) -> String?
     ) -> UpdateInstallerApplyOutcome {
+        // Revalidate the final copy after the parent exits and before touching
+        // the installed app. A rejection preserves all recovery artifacts.
+        if let error = validateIncoming(incoming) {
+            return UpdateInstallerApplyOutcome(
+                status: .recoveryRequired,
+                detail: "The incoming update failed validation: \(error)",
+                preservedBackup: nil,
+                reopenedApplication: nil
+            )
+        }
         let parent = destination.deletingLastPathComponent()
         let backup = backupURL ?? parent.appendingPathComponent(
             ".Lyrinotch.backup-\(UUID().uuidString).app",

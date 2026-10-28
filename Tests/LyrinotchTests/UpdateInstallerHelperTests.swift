@@ -17,7 +17,8 @@ final class UpdateInstallerHelperTests: XCTestCase {
             destination: urls.destination,
             cleanup: urls.cleanup,
             operations: operations,
-            backupURL: urls.backup
+            backupURL: urls.backup,
+            validateIncoming: { _ in nil }
         )
 
         XCTAssertEqual(outcome.status, .restoredPreviousApp)
@@ -43,7 +44,8 @@ final class UpdateInstallerHelperTests: XCTestCase {
             destination: urls.destination,
             cleanup: urls.cleanup,
             operations: operations,
-            backupURL: urls.backup
+            backupURL: urls.backup,
+            validateIncoming: { _ in nil }
         )
 
         XCTAssertEqual(outcome.status, .recoveryRequired)
@@ -67,7 +69,8 @@ final class UpdateInstallerHelperTests: XCTestCase {
             destination: urls.destination,
             cleanup: urls.cleanup,
             operations: operations,
-            backupURL: urls.backup
+            backupURL: urls.backup,
+            validateIncoming: { _ in nil }
         )
 
         XCTAssertEqual(outcome.status, .restoredPreviousApp)
@@ -88,7 +91,8 @@ final class UpdateInstallerHelperTests: XCTestCase {
             destination: urls.destination,
             cleanup: urls.cleanup,
             operations: operations,
-            backupURL: urls.backup
+            backupURL: urls.backup,
+            validateIncoming: { _ in nil }
         )
 
         XCTAssertEqual(outcome.status, .installed)
@@ -97,6 +101,31 @@ final class UpdateInstallerHelperTests: XCTestCase {
         XCTAssertFalse(operations.itemExists(at: urls.incoming))
         XCTAssertFalse(operations.itemExists(at: urls.cleanup))
         XCTAssertTrue(operations.itemExists(at: urls.destination))
+    }
+
+    func testValidationRejectionLeavesInstalledAppAndArtifactsUntouched() {
+        let urls = makeURLs()
+        let existing: Set<URL> = [urls.incoming, urls.destination, urls.cleanup]
+        let operations = FakeUpdateInstallerOperations(existing: existing)
+        var validated: URL?
+
+        let outcome = UpdateInstallerHelper.apply(
+            incoming: urls.incoming,
+            destination: urls.destination,
+            cleanup: urls.cleanup,
+            operations: operations,
+            backupURL: urls.backup,
+            validateIncoming: { url in
+                validated = url
+                return "untrusted signer"
+            }
+        )
+
+        XCTAssertEqual(validated, urls.incoming)
+        XCTAssertEqual(outcome.status, .recoveryRequired)
+        XCTAssertEqual(operations.existing, existing)
+        XCTAssertTrue(operations.opened.isEmpty)
+        XCTAssertEqual(outcome.detail?.contains("untrusted signer"), true)
     }
 
     private func makeURLs() -> (
@@ -121,6 +150,7 @@ private final class FakeUpdateInstallerOperations: UpdateInstallerOperating {
     }
 
     private(set) var existing: Set<URL>
+    private(set) var opened: [URL] = []
     private let moveFailures: Set<Move>
     private var openResults: [URL: [Bool]]
 
@@ -156,6 +186,7 @@ private final class FakeUpdateInstallerOperations: UpdateInstallerOperating {
     }
 
     func openApplication(at url: URL) -> Bool {
+        opened.append(url)
         guard existing.contains(url) else { return false }
         guard var results = openResults[url], !results.isEmpty else { return true }
         let result = results.removeFirst()

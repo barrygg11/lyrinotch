@@ -38,9 +38,36 @@ public enum ReleaseUpdatePolicy {
         _ url: URL,
         repositoryPath: String
     ) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              url.host?.lowercased() == "github.com"
-        else { return false }
-        return url.path.hasPrefix("/\(repositoryPath)/releases/download/")
+        guard let parts = releasePathComponents(url, repositoryPath: repositoryPath) else { return false }
+        return parts.count >= 6 && parts[3] == "download"
+    }
+
+    public static func isTrustedGitHubReleasePageURL(
+        _ url: URL,
+        repositoryPath: String
+    ) -> Bool {
+        guard let parts = releasePathComponents(url, repositoryPath: repositoryPath) else { return false }
+        return (parts.count == 4 && parts[3] == "latest")
+            || (parts.count >= 5 && parts[3] == "tag")
+    }
+
+    private static func releasePathComponents(_ url: URL, repositoryPath: String) -> [String]? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "github.com",
+              components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443
+        else { return nil }
+        let encoded = components.percentEncodedPath.lowercased()
+        guard !encoded.contains("%2f"), !encoded.contains("%5c") else { return nil }
+        let parts = components.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let repository = repositoryPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.first == "", repository.count == 2,
+              parts.dropFirst().allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\\") }),
+              repository.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              parts.count >= 4, parts[1] == repository[0], parts[2] == repository[1],
+              parts[3] == "releases"
+        else { return nil }
+        return Array(parts.dropFirst())
     }
 }

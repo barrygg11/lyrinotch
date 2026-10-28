@@ -1,4 +1,6 @@
 import AppKit
+import Darwin
+import ImageIO
 import XCTest
 @testable import LyrinotchCore
 
@@ -131,6 +133,60 @@ final class ArtworkServiceTests: XCTestCase {
             source: .appleMusic
         )
 
+        XCTAssertNil(image)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @MainActor
+    func testMusicArtworkAcceptsRegularFileAndRejectsSymlinkAndFIFO() async throws {
+        let root = FileManager.default.temporaryDirectory
+        let target = root.appendingPathComponent("lyrinotch-music-art-\(UUID()).img")
+        let link = root.appendingPathComponent("lyrinotch-music-art-\(UUID()).img")
+        let fifo = root.appendingPathComponent("lyrinotch-music-art-\(UUID()).img")
+        defer {
+            for url in [target, link, fifo] { try? FileManager.default.removeItem(at: url) }
+        }
+        try Self.onePixelPNG.write(to: target)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+        for url in [link, fifo] {
+            let service = ArtworkService(executor: ArtworkURLExecutor(output: url.path), session: makeSession())
+            let rejected = await service.image(for: makeTrack(source: .appleMusic), source: .appleMusic)
+            XCTAssertNil(rejected)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+        }
+        let service = ArtworkService(executor: ArtworkURLExecutor(output: target.path), session: makeSession())
+        let accepted = await service.image(for: makeTrack(source: .appleMusic), source: .appleMusic)
+        XCTAssertNotNil(accepted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @MainActor
+    func testRejectsMultiFrameImageContainer() async throws {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(Self.onePixelPNG as CFData, nil))
+        let frame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, "com.compuserve.gif" as CFString, 2, nil))
+        CGImageDestinationAddImage(destination, frame, nil)
+        CGImageDestinationAddImage(destination, frame, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        ArtworkURLProtocol.mimeType = "image/gif"
+        ArtworkURLProtocol.data = data as Data
+        let service = ArtworkService(executor: ArtworkURLExecutor(output: "https://example.test/art.gif"), session: makeSession())
+        let image = await service.image(for: makeTrack(), source: .spotify)
+        XCTAssertNil(image)
+    }
+
+    @MainActor
+    func testMusicArtworkRejectsAndCleansOversizedRegularFile() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lyrinotch-music-art-\(UUID()).img")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(repeating: 0, count: 65).write(to: url)
+        let service = ArtworkService(
+            executor: ArtworkURLExecutor(output: url.path), session: makeSession(), maximumArtworkBytes: 64
+        )
+        let image = await service.image(for: makeTrack(source: .appleMusic), source: .appleMusic)
         XCTAssertNil(image)
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }

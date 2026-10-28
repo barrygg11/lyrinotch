@@ -6,6 +6,8 @@ import LyrinotchCore
 /// Checks GitHub Releases and can download + install the DMG asset in-place.
 enum UpdateChecker {
     static let maximumUpdateDownloadBytes: Int64 = 512 * 1024 * 1024
+    static let maximumMetadataBytes = 1_048_576
+    static let maximumReleaseAssets = 1_000
 
     static func isUpdateDownloadSizeAllowed(_ bytes: Int64) -> Bool {
         bytes >= 0 && bytes <= maximumUpdateDownloadBytes
@@ -100,7 +102,7 @@ enum UpdateChecker {
     }
 
     /// Query `GET /repos/{owner}/{repo}/releases/latest`.
-    static func checkForUpdates() async -> Outcome {
+    static func checkForUpdates(session: URLSession = .shared) async -> Outcome {
         guard let repo = AppInfo.githubRepositoryPath else {
             return .notConfigured
         }
@@ -116,24 +118,31 @@ enum UpdateChecker {
         request.timeoutInterval = 20
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse {
-                if http.statusCode == 404 {
-                    return .failed(message: L10n.t("update.no_releases"))
-                }
-                guard (200..<300).contains(http.statusCode) else {
-                    return .failed(message: L10n.t("update.http_error", http.statusCode))
-                }
+            let loaded = try await BoundedResponseLoader.data(
+                for: request, in: session, maximumBytes: maximumMetadataBytes
+            )
+            guard loaded.response.url?.scheme?.lowercased() == "https" else {
+                return .failed(message: L10n.t("update.untrusted_download"))
+            }
+            if loaded.response.statusCode == 404 {
+                return .failed(message: L10n.t("update.no_releases"))
+            }
+            guard (200..<300).contains(loaded.response.statusCode) else {
+                return .failed(message: L10n.t("update.http_error", loaded.response.statusCode))
             }
 
-            let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
+            let release = try JSONDecoder().decode(GitHubRelease.self, from: loaded.data)
+            guard (release.assets?.count ?? 0) <= maximumReleaseAssets else {
+                return .failed(message: L10n.t("update.failed", "too many release assets"))
+            }
             let latestRaw = release.tagName
             let latest = ReleaseUpdatePolicy.normalizeVersion(latestRaw)
             let currentNorm = ReleaseUpdatePolicy.normalizeVersion(current)
 
             if ReleaseUpdatePolicy.compareVersions(latest, currentNorm) > 0 {
-                let page = release.htmlURL.flatMap(URL.init(string:))
-                    ?? URL(string: "\(AppInfo.repositoryURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")))/releases/latest")
+                let page = release.htmlURL.flatMap(URL.init(string:)).flatMap {
+                    ReleaseUpdatePolicy.isTrustedGitHubReleasePageURL($0, repositoryPath: repo) ? $0 : nil
+                } ?? URL(string: "https://github.com/\(repo)/releases/latest")
                 guard let page else {
                     return .failed(message: L10n.t("update.bad_release_url"))
                 }
@@ -163,7 +172,10 @@ enum UpdateChecker {
 
     @discardableResult
     static func openReleasePage(_ url: URL) -> Bool {
-        NSWorkspace.shared.open(url)
+        guard let repo = AppInfo.githubRepositoryPath,
+              ReleaseUpdatePolicy.isTrustedGitHubReleasePageURL(url, repositoryPath: repo)
+        else { return false }
+        return NSWorkspace.shared.open(url)
     }
 
     /// Automatic replacement is available only for Developer ID builds configured
@@ -191,8 +203,8 @@ enum UpdateChecker {
         guard runningApp.pathExtension == "app" else {
             return .failed(message: L10n.t("update.secure_install_unavailable"))
         }
-        if let validationError = await validateDownloadedApp(
-            runningApp,
+        if let validationError = UpdateAppValidator.validationError(
+            at: runningApp,
             expectedVersion: AppInfo.shortVersion,
             expectedTeamID: expectedTeamID
         ) {
@@ -218,8 +230,11 @@ enum UpdateChecker {
                 onProgress: progress
             )
             let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
             let (bytes, response) = try await session.download(from: asset.url)
-            session.invalidateAndCancel()
+            guard response.url?.scheme?.lowercased() == "https" else {
+                return .failed(message: L10n.t("update.untrusted_download"))
+            }
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 return .failed(message: L10n.t("update.http_error", http.statusCode))
             }
@@ -301,8 +316,8 @@ enum UpdateChecker {
         progress?(0.95)
 
         let destination = installDestinationURL()
-        if let validationError = await validateDownloadedApp(
-            stagedApp,
+        if let validationError = UpdateAppValidator.validationError(
+            at: stagedApp,
             expectedVersion: expectedVersion,
             expectedTeamID: expectedTeamID
         ) {
@@ -332,7 +347,8 @@ enum UpdateChecker {
             "--parent-pid", String(pid),
             "--incoming-app", incomingApp.path,
             "--destination-app", destination.path,
-            "--cleanup-directory", updateStageDir.path
+            "--cleanup-directory", updateStageDir.path,
+            "--expected-version", expectedVersion
         ]
         do {
             try process.run()
@@ -383,41 +399,6 @@ enum UpdateChecker {
         } catch {
             return ProcessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
-    }
-
-    private static func validateDownloadedApp(
-        _ appURL: URL,
-        expectedVersion: String,
-        expectedTeamID: String
-    ) async -> String? {
-        guard let bundle = Bundle(url: appURL) else { return "invalid app bundle" }
-        guard bundle.bundleIdentifier == AppInfo.bundleIdentifier else {
-            return "bundle identifier mismatch"
-        }
-        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        guard ReleaseUpdatePolicy.normalizeVersion(version)
-                == ReleaseUpdatePolicy.normalizeVersion(expectedVersion)
-        else {
-            return "version mismatch"
-        }
-
-        let verify = await runProcess("/usr/bin/codesign", arguments: [
-            "--verify", "--deep", "--strict", "--verbose=2", appURL.path
-        ])
-        guard verify.exitCode == 0 else {
-            return verify.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let detail = await runProcess("/usr/bin/codesign", arguments: [
-            "-d", "--verbose=4", appURL.path
-        ])
-        let metadata = detail.stdout + "\n" + detail.stderr
-        let teamID = String(metadata
-            .split(separator: "\n")
-            .first(where: { $0.hasPrefix("TeamIdentifier=") })?
-            .dropFirst("TeamIdentifier=".count) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard teamID == expectedTeamID else { return "Developer Team ID mismatch" }
-        return nil
     }
 
     private static func sha256(of url: URL) throws -> String {

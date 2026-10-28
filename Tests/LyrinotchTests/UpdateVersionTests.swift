@@ -46,4 +46,46 @@ final class UpdateVersionTests: XCTestCase {
         )
         XCTAssertNil(ReleaseUpdatePolicy.normalizedSHA256("sha256:not-a-digest"))
     }
+
+    func testReleasePagesAreLimitedToThisRepository() throws {
+        for raw in [
+            "https://github.com/acme/lyrinotch/releases/latest",
+            "https://github.com/acme/lyrinotch/releases/tag/v1.2.3",
+            "https://github.com:443/acme/lyrinotch/releases/tag/release/v1.2.3"
+        ] {
+            XCTAssertTrue(ReleaseUpdatePolicy.isTrustedGitHubReleasePageURL(
+                try XCTUnwrap(URL(string: raw)), repositoryPath: "acme/lyrinotch"
+            ), raw)
+        }
+        for raw in [
+            "file:///Applications/Calculator.app",
+            "http://github.com/acme/lyrinotch/releases/latest",
+            "https://github.com.evil.example/acme/lyrinotch/releases/latest",
+            "https://github.com/acme/other/releases/latest",
+            "https://github.com/acme/lyrinotch/issues/new",
+            "https://user@github.com/acme/lyrinotch/releases/latest",
+            "https://github.com:8443/acme/lyrinotch/releases/latest",
+            "https://github.com/acme/lyrinotch/releases/tag/../../other",
+            "https://github.com/acme/lyrinotch/releases/tag/%2e%2e/other"
+        ] {
+            XCTAssertFalse(ReleaseUpdatePolicy.isTrustedGitHubReleasePageURL(
+                try XCTUnwrap(URL(string: raw)), repositoryPath: "acme/lyrinotch"
+            ), raw)
+        }
+    }
+
+    func testRejectsAmbiguousAssetPathsAndAuthority() throws {
+        for raw in [
+            "https://user:pass@github.com/acme/lyrinotch/releases/download/v1/file.dmg",
+            "https://github.com:8443/acme/lyrinotch/releases/download/v1/file.dmg",
+            "https://github.com/acme/lyrinotch/releases/download/v1/../../other/file.dmg",
+            "https://github.com/acme/lyrinotch/releases/download/v1/%2E%2E/file.dmg",
+            "https://github.com/acme/lyrinotch/releases/download/v1%2Fother/file.dmg",
+            "https://github.com/acme/lyrinotch/releases/download/v1%5Cother/file.dmg"
+        ] {
+            XCTAssertFalse(ReleaseUpdatePolicy.isTrustedGitHubReleaseAssetURL(
+                try XCTUnwrap(URL(string: raw)), repositoryPath: "acme/lyrinotch"
+            ), raw)
+        }
+    }
 }
