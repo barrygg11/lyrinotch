@@ -20,9 +20,6 @@ This update makes overlay controls easier to use, adds lyric-search filters and 
 - Resize the overlay when translated lyrics arrive or disappear, keeping its top edge in place and the timing controls visible.
 - Releasing a drag outside the overlay starts the normal collapse delay without requiring another pointer movement.
 - Package both standard macOS and legacy flat SwiftPM resource bundles without adding conflicting metadata.
-- Require an Apple Developer ID signature matching the expected app and Team ID before an automatic update, and validate the final incoming copy again before replacement.
-- Limit update metadata and subprocess output, and restrict release links to this project's GitHub repository.
-- Read temporary artwork through verified file descriptors and reject symbolic links, non-regular files, oversized images, and multi-frame images.
 
 ## Install or update
 

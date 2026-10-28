@@ -1,6 +1,6 @@
 <!-- readme-revision: 3 -->
-<!-- source-version: 1.1.0 -->
-<!-- source-build: 3 -->
+<!-- source-version: 1.1.1 -->
+<!-- source-build: 4 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch 应用图标">
@@ -18,7 +18,7 @@
 
 | | |
 |---|---|
-| **当前源码版本** | 1.1.0（build 3） |
+| **当前源码版本** | 1.1.1（build 4） |
 | **平台** | macOS 14+；推荐使用 Apple Silicon |
 | **播放器** | Spotify 桌面应用和／或 Music.app |
 | **界面语言** | English、繁體中文、简体中文、日本語，以及跟随系统 |

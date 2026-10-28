@@ -1,6 +1,6 @@
 <!-- readme-revision: 3 -->
-<!-- source-version: 1.1.0 -->
-<!-- source-build: 3 -->
+<!-- source-version: 1.1.1 -->
+<!-- source-build: 4 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch app 圖示">
@@ -18,7 +18,7 @@ Lyrinotch 是一款非官方的第三方 macOS 選單列 app，可在 MacBook �
 
 | | |
 |---|---|
-| **目前原始碼版本** | 1.1.0（build 3） |
+| **目前原始碼版本** | 1.1.1（build 4） |
 | **平台** | macOS 14+；建議使用 Apple Silicon |
 | **播放器** | Spotify 桌面版 app 和／或 Music.app |
 | **介面語言** | English、繁體中文、简体中文、日本語，以及跟隨系統 |

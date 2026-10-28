@@ -82,15 +82,15 @@ enum AppInfo {
     /// `CFBundleShortVersionString`, with a source-version fallback for `swift run`.
     static var shortVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "1.1.0"
+            ?? "1.1.1"
     }
 
     /// `CFBundleVersion` build number (always a string for display).
     static var buildNumber: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "3"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4"
     }
 
-    /// e.g. `1.1.0 (3)` — marketing + build, standard for support tickets.
+    /// e.g. `1.1.1 (4)` — marketing + build, standard for support tickets.
     static var versionWithBuild: String {
         "\(shortVersion) (\(buildNumber))"
     }

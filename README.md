@@ -1,6 +1,6 @@
 <!-- readme-revision: 3 -->
-<!-- source-version: 1.1.0 -->
-<!-- source-build: 3 -->
+<!-- source-version: 1.1.1 -->
+<!-- source-build: 4 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch app icon">
@@ -18,7 +18,7 @@ An unofficial, third-party macOS menu-bar app that keeps synchronized lyrics clo
 
 | | |
 |---|---|
-| **Current source version** | 1.1.0 (build 3) |
+| **Current source version** | 1.1.1 (build 4) |
 | **Platform** | macOS 14+; Apple Silicon recommended |
 | **Players** | Spotify desktop app and/or Music.app |
 | **Interface languages** | English, Traditional Chinese, Simplified Chinese, Japanese, and Follow System |

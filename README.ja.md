@@ -1,6 +1,6 @@
 <!-- readme-revision: 3 -->
-<!-- source-version: 1.1.0 -->
-<!-- source-build: 3 -->
+<!-- source-version: 1.1.1 -->
+<!-- source-build: 4 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch アプリアイコン">
@@ -18,7 +18,7 @@ Spotify と Apple Music 向けに、同期歌詞を MacBook のノッチ付近�
 
 | | |
 |---|---|
-| **現在のソースバージョン** | 1.1.0 (build 3) |
+| **現在のソースバージョン** | 1.1.1 (build 4) |
 | **プラットフォーム** | macOS 14 以降。Apple Silicon 推奨 |
 | **プレイヤー** | Spotify デスクトップアプリおよび／または Music.app |
 | **インターフェース言語** | 英語、繁体字中国語、簡体字中国語、日本語、および「システムに従う（Follow System）」 |
