@@ -12,15 +12,18 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import sys
+import tempfile
 from collections import deque
 from pathlib import Path
 
 try:
     from PIL import Image
-except ImportError:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "pillow", "-q"])
-    from PIL import Image
+except ImportError as exc:
+    raise SystemExit(
+        "Pillow is required to generate icons. Install a pinned version inside "
+        "a virtual environment first (for example: "
+        "`python3 -m venv .venv && .venv/bin/pip install 'pillow==11.*'`)."
+    ) from exc
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -178,12 +181,11 @@ def main() -> None:
     # Keep a regenerable source copy next to it.
     img.save(resources / "AppIcon-source.png")
 
-    iconset = Path("/tmp/lyrinotch-icon.iconset")
-    if iconset.exists():
-        shutil.rmtree(iconset)
-    save_iconset(app, iconset)
     icns = resources / "AppIcon.icns"
-    subprocess.check_call(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)])
+    with tempfile.TemporaryDirectory(prefix="lyrinotch-icon-") as tmp_dir:
+        iconset = Path(tmp_dir) / "Lyrinotch.iconset"
+        save_iconset(app, iconset)
+        subprocess.check_call(["iconutil", "-c", "icns", str(iconset), "-o", str(icns)])
     print(f"wrote {icns} ({icns.stat().st_size} bytes)")
 
     mask = design_mask(img, is_bg)

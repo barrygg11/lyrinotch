@@ -64,6 +64,8 @@ final class GlobalHotKeyMonitor {
     var onToggleExpand: (() -> Void)?
     var onLyricDelayPlus: (() -> Void)?
     var onLyricDelayMinus: (() -> Void)?
+    var onToggleDesktopLyrics: (() -> Void)?
+    var onToggleDesktopLock: (() -> Void)?
 
     init(backend: (any GlobalHotKeyBackend)? = nil) {
         self.backend = backend ?? CarbonHotKeyBackend()
@@ -156,6 +158,8 @@ final class GlobalHotKeyMonitor {
         case .toggleExpand: onToggleExpand?()
         case .lyricDelayPlus: onLyricDelayPlus?()
         case .lyricDelayMinus: onLyricDelayMinus?()
+        case .toggleDesktopLyrics: onToggleDesktopLyrics?()
+        case .toggleDesktopLock: onToggleDesktopLock?()
         }
     }
 

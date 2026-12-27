@@ -2,6 +2,18 @@ import XCTest
 @testable import LyrinotchCore
 
 final class OverlayHoverStateTests: XCTestCase {
+    func testManualCollapseCancelsDwellUntilNextEntryEvenDuringExitGracePeriod() {
+        var state = OverlayHoverState(mode: .dwell)
+        XCTAssertNil(state.move(inside: true, at: 0))
+        state.dismiss()
+        XCTAssertNil(state.consumeTransition(at: 0.3))
+        XCTAssertNil(state.move(inside: true, at: 0.4))
+        XCTAssertNil(state.consumeTransition(at: 0.7))
+        XCTAssertNil(state.move(inside: false, at: 1))
+        XCTAssertNil(state.move(inside: true, at: 1.1))
+        XCTAssertEqual(state.consumeTransition(at: 1.31), true)
+    }
+
     func testDwellDoesNotRestartWhenPointerMovesWithinTarget() {
         var state = OverlayHoverState(mode: .dwell)
         XCTAssertNil(state.move(inside: true, at: 10))

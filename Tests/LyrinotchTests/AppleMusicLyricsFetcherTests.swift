@@ -72,6 +72,14 @@ final class AppleMusicLyricsFetcherTests: XCTestCase {
         }
     }
 
+    func testLyricsScriptRejectsFieldSeparatorInTrackMetadata() {
+        let script = AppleMusicLyricsFetcher.lyricsScript
+        XCTAssertTrue(
+            script.contains("if tid contains sep or trackName contains sep or trackArtist contains sep then")
+        )
+        XCTAssertTrue(script.contains("Unsupported separator in track metadata"))
+    }
+
     private var track: Track {
         Track(
             id: "music-id",

@@ -1,6 +1,6 @@
-<!-- readme-revision: 3 -->
-<!-- source-version: 1.1.1 -->
-<!-- source-build: 4 -->
+<!-- readme-revision: 7 -->
+<!-- source-version: 1.2.0 -->
+<!-- source-build: 6 -->
 
 <p align="center">
   <img src="Resources/AppIcon.png" width="128" height="128" alt="Lyrinotch app icon">
@@ -18,7 +18,7 @@ An unofficial, third-party macOS menu-bar app that keeps synchronized lyrics clo
 
 | | |
 |---|---|
-| **Current source version** | 1.1.1 (build 4) |
+| **Current source version** | 1.2.0 (build 6) |
 | **Platform** | macOS 14+; Apple Silicon recommended |
 | **Players** | Spotify desktop app and/or Music.app |
 | **Interface languages** | English, Traditional Chinese, Simplified Chinese, Japanese, and Follow System |
@@ -45,7 +45,9 @@ The in-app version is available from **About Lyrinotch → Disclaimer**.
 
 - **Notched MacBooks:** the collapsed island shows the current lyric below the camera housing; hover or expand it for more lines and controls.
 - **Other displays:** a floating card appears below the menu bar.
-- Follow the mouse, use the main display, or pin the overlay to a specific screen.
+- In **Settings → Display & Interaction**, choose the main display, follow the pointer, pin the overlay to a specific screen, or switch back to preferring a notched display.
+- Show desktop lyrics independently of the top overlay. Hover over the unlocked window for hints. Drag the window to move it or drag its bottom-right corner to resize it. Lock it from the menu bar to pass clicks through to the app beneath it. Unlock it there to move or resize it again.
+- Lyrinotch saves the display UUID and the window’s relative position on that display to help restore desktop lyrics after a change in display arrangement or resolution.
 - Optionally hide in full screen, allow click-through behavior, adjust layout, and choose the expanded presentation mode.
 - Choose immediate hover, hover after a short dwell, or click to expand. The default waits 200 ms before expanding and 350 ms after the pointer leaves before collapsing; returning to the overlay cancels the pending collapse.
 
@@ -54,20 +56,31 @@ The in-app version is available from **About Lyrinotch → Disclaimer**.
 - Reads title, artist, album, duration, position, artwork, and playback state through local AppleScript Automation.
 - Supports Automatic, Prefer Spotify, and Prefer Apple Music selection, with fallback when the preferred player is not playing.
 - Keeps previous, play/pause, next, and seek/progress in the main playback area. Show or hide a separate timing-adjustment row for the current track; the app remembers that choice.
-- Record custom global hotkeys for the four existing actions, disable them individually, or restore defaults. Duplicate shortcuts and system registration failures are shown per action. Packaged apps also support launch at login.
+- In **Settings → General**, record global hotkeys, disable them individually, or restore defaults. The two hotkeys for showing or hiding desktop lyrics and locking or unlocking the window are off by default. The original four shortcuts are unchanged. Duplicate shortcuts and system registration failures are shown per action.
+- Packaged apps also support launch at login.
 
 ### Appearance and accessibility
 
-- Adjust lyric size, surface opacity, artwork-derived color, spacing, vertical position, and display behavior with live previews.
+- In Settings, press **⌘F** to find an option. Restoring one tab’s defaults preserves manually selected lyrics, track corrections, and Tap Sync projects.
+- **Appearance** previews the notch island, floating card, and desktop lyrics. Preview translations are examples only.
+- In **Settings → Appearance**, choose Classic, Dusk, Ocean, or Forest as the default theme for all three views. To use a different theme on one display, select that display, enable its custom theme, and choose a swatch. Turn off the override to follow the default again.
+- The island and card share font size and background intensity and can use a color from the album cover. When expanded, they balance the main lyric across lines to avoid leaving a single character on the last line. A lyric can shrink by up to 5% if that saves a line. Your font size setting stays the same.
+- Desktop lyrics have their own font, size (17–36 pt), text color, shadow strength, and background opacity. Set background opacity to 0% to show just the text.
 - Configure Liquid Glass independently for the notch island and floating card where the running macOS version supports it.
 - Uses the chosen interface language across Settings and presentation text.
 - Keeps paused controls available so playback can be resumed from the overlay.
 
 <!-- section: lyrics -->
 
+The lyric search window shows the version in use. Lyrinotch recommends synchronized lyrics when the title and artist match and the duration differs by no more than 5 seconds. Recommendations use the loaded results without additional provider requests.
+
 Select a search result to preview its lyrics, timestamps, source, and duration difference before choosing **Apply Lyrics**. Previewing does not replace the current lyrics or make an additional provider request.
 
+For synchronized results, turn on **Follow Playback** to scroll the preview to the current line. This option is off by default. It uses the player’s position without lyric timing corrections and leaves playback and the active lyrics unchanged.
+
 Filter results to synchronized lyrics or a specific source, then keep provider order or sort by the closest duration to the current track. Filtering and sorting use the results already loaded and make no additional provider requests. Empty searches and filters with no matches have distinct guidance.
+
+Before you switch lyric versions or import an LRC file, Lyrinotch saves the previous lyrics locally, including Tap Sync anchors and undo history. It keeps one previous version per track, with separate entries for each player and a limit of 100 tracks in total. Restore and pin the previous version from the search window. Restoring lyrics does not bring back the old per-track timing offset.
 
 ## Lyrics, translation, and timing
 
@@ -83,17 +96,27 @@ Filter results to synchronized lyrics or a specific source, then keep provider o
 
 Provider preferences control both automatic lookup and manual search. Lyrinotch does not scrape Spotify Web or Apple Music Web, and it does not bundle copyrighted `.lrc` files in this repository.
 
+### Word-by-word highlighting
+
+Turn word-by-word highlighting on or off in **Settings → Appearance**. This effect requires Enhanced LRC lyrics with inline `<mm:ss.xx>` timestamps. Standard line-timed LRC and plain text keep their usual display.
+
+```text
+[00:12.00]<00:12.00>Moonlight <00:12.50>fills <00:13.00>the <00:13.50>harbor
+```
+
 ### Recovery when synchronized lyrics are missing
 
 - Plain lyrics, too few timed lines, and a sparse playback window are reported as different states rather than one generic calibration failure.
 - When the current track has no lyrics or a lookup fails, use the offered search, retry, or LRC import actions. Plain lyrics provide a direct route to Tap Sync; unavailable actions stay hidden while playback is not ready or lyrics are loading.
-- Import an existing LRC when you trust its version.
+- Import a matching LRC file from Settings or the overlay. If the track or player changes while you select or load the file, Lyrinotch skips the import.
 - Use **Tap Sync** to mark lines during one playback. Exact taps remain exact; gaps, intros, and outros are estimated from neighboring anchors and the original cadence.
 - Tap Sync drafts, undo history, source fingerprints, and generated timelines can survive restart without retaining the imported file path.
 
 ### Translation
 
-Optional translation supports Traditional Chinese, Simplified Chinese, English, and Japanese through MyMemory. MyMemory infers the source language, while the user chooses the target language. The current and next lyric lines may be sent with the inferred source language and user-selected target language so the next line can be ready in time.
+Optional translation through MyMemory supports Traditional Chinese, Simplified Chinese, English, and Japanese. Lyrinotch estimates the source language locally and may send the current and next lyric lines to MyMemory with that language and your chosen target language. When both the top overlay and desktop lyrics are hidden, Lyrinotch pauses translation and prefetching.
+
+Under **Settings → Lyrics**, enable **Show translation** and then **Allow translation of local lyrics** to send lines from imported LRC files, Tap Sync, Music app lyrics or unknown sources to MyMemory. This extra permission defaults to off and resets when you turn off translation.
 
 ### Timing correction
 
@@ -113,7 +136,7 @@ Lyrinotch needs Automation access for each player it reads or controls.
 
 1. Open Apple Music and/or Spotify first.
 2. Open **Lyrinotch Settings → Players**.
-3. Select **Check Permission** for one player, or **Check All Permissions** to verify them sequentially.
+3. Select **Authorize** or **Check Permission** next to a player, or use **Check All Permissions** to check both in sequence.
 4. Respond to the macOS consent prompt if one appears.
 
 The app distinguishes **Authorized**, **Not authorized**, **Denied**, **Player not open**, **Verification timed out**, and **Not verified**. “Player not open” is not a denied permission—launch that player and check again. If access was denied, enable Lyrinotch under **System Settings → Privacy & Security → Automation** and recheck it in the app.
@@ -123,6 +146,8 @@ Changing the app’s signature or running a differently packaged copy can cause 
 ### Microphone
 
 Microphone permission is requested only after you enable automatic lyric calibration or start a manual recalibration that can use speaker feedback. You can leave it disabled and use LRC import, Tap Sync, or manual offsets instead.
+
+Recording requires recognized speaker output and an identifiable microphone. Pausing playback ends the current calibration and cancels pending retries. If automatic calibration is enabled, resuming playback may start a new calibration. Changing the microphone or output device or denying microphone access also stops calibration.
 
 <!-- section: privacy -->
 
@@ -139,10 +164,17 @@ Lyrinotch can use fully local lyric sources, but online provider lookup, transla
 | Calibrate timing with a microphone | Local, optional | No microphone audio is uploaded. A 10–18 second pass is reduced in memory to an onset/energy envelope; raw samples are not written to disk. |
 | Import LRC or use Tap Sync | Local | Nothing. Parsed timelines, anchors, undo history, track identity, and lyric fingerprints may be stored locally. The original file path is not retained. |
 | Check for updates | Network, GitHub | App version and standard HTTP request metadata. |
+| Report a problem | GitHub or mail app | Opens a blank template. You can copy, review and paste diagnostics yourself. |
 | Spotify / Apple account login | Not used | Lyrinotch stores no Spotify or Apple OAuth tokens. |
 | Analytics, ads, or first-party telemetry | None | Lyrinotch operates no user-tracking backend. |
 
-Locally persisted data can include preferences, selected lyrics, provider caches, artwork caches, translation cache, per-track offsets, calibration confidence/environment fingerprints, and Tap Sync projects. **Clear Selected Lyrics and Track Corrections…** removes manually selected lyrics, per-track timing corrections, Tap Sync drafts and undo history, and memory caches; other preferences are unchanged.
+Lyrinotch stores preferences, selected lyrics, track corrections (including calibration confidence and environment fingerprints), and Tap Sync projects locally. It also caches lyrics, artwork, and translations.
+
+Lyrics, artwork and translation requests use in-memory service caches with HTTP caching, cookies and credential storage disabled. Clearing caches or all data also removes the app’s legacy HTTP cache. Normal quit waits for queued local lyric saves and deletions.
+
+Under **Settings → General → Local Data**, choose what to clear. The four options are caches only, corrections for all tracks, manually selected lyrics and Tap Sync projects (including drafts and undo history), or all three groups. Clearing manually selected lyrics or all data also removes saved previous versions. Clearing data preserves your preferences.
+
+Clearing caches cancels pending translations and next-line prefetch while keeping the translation on screen. Hidden lyric windows discard their display content. Deleting only manual lyrics keeps both original lines and translations in the translation cache. Choose **All local lyrics data** to clear both.
 
 For the security-reporting policy and the detailed local-processing commitments, see [SECURITY.md](SECURITY.md).
 
@@ -290,7 +322,7 @@ The README checker requires identical revision/version markers and section order
 Focused pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), keep provider/privacy behavior explicit, update all four READMEs when public behavior changes, and run the verification commands above.
 
 - General bugs and feature requests: [GitHub Issues](https://github.com/barrygg11/lyrinotch/issues)
-- In-app diagnostics: **About → Report a problem…**
+- Copy diagnostics under **About → Copy diagnostics**.
 - Security-sensitive reports: [SECURITY.md](SECURITY.md)
 - Project support: [Ko-fi](https://ko-fi.com/barrylai)
 

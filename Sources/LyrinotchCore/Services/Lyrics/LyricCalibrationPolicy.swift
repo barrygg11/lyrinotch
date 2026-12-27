@@ -61,7 +61,7 @@ public enum LyricCalibrationPolicy {
     public static func acceptsStoredOffset(
         _ entry: TrackLyricOffsetEntry,
         lyricsFingerprint: String,
-        audioRoute: String,
+        audioRoute: String?,
         now: Date = Date()
     ) -> Bool {
         guard !lyricsFingerprint.isEmpty,
@@ -77,6 +77,7 @@ public enum LyricCalibrationPolicy {
             // speaker route because they do not measure acoustic latency.
             return true
         case "auto":
+            guard let audioRoute else { return false }
             let age = now.timeIntervalSince(entry.updatedAt)
             return age >= -300
                 && age <= maximumStoredAutomaticAge

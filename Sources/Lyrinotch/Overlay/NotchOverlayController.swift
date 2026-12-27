@@ -27,6 +27,8 @@ final class NotchOverlayController {
     private var latestTrack = Track.empty
     private var latestLines: [LyricLine] = []
     private var latestPosition: TimeInterval = 0
+    private var collapsedLyricText: String?
+    private var collapsedLyricHeightCache: (text: String, device: CGSize, extra: CGFloat, font: Double, height: CGFloat)?
     private var latestAvailability: LyricsAvailability = .skipped
     private var latestStatus: String?
     private var latestSource: MusicPlayerSource?
@@ -34,11 +36,15 @@ final class NotchOverlayController {
     private var islandMode: IslandMode = .collapsed
     private var expandLocked = false
     private var appearance = OverlayAppearance.default
+    private var screenThemes: [String: LyricsTheme] = [:]
     private var screenPlacement: ScreenPlacement = .preferNotched
     private var verticalOffset: CGFloat = 0
     private var islandExtraWidth: CGFloat = 0
     private var lyricAccent: Color?
     private var translationText: String?
+    private var reservesTranslationSpace = false
+    private var recoveryActions: [LyricsRecoveryAction] = []
+    private var isImportingLyrics = false
     private var isLoadingLyrics = false
     private var syncStatusText: String?
     private var trackOffsetSeconds: Double = 0
@@ -51,6 +57,7 @@ final class NotchOverlayController {
     var onPrevious: (() -> Void)?
     var onSeek: ((TimeInterval) -> Void)?
     var onRefreshLyrics: (() -> Void)?
+    var onRecoverLyrics: ((LyricsRecoveryAction) -> Void)?
     var onNudgeTrackOffset: ((Double) -> Void)?
     var onResetTrackOffset: (() -> Void)?
     var onToggleTimingControls: (() -> Void)?
@@ -126,10 +133,12 @@ final class NotchOverlayController {
         screenPlacement: ScreenPlacement,
         verticalOffset: Double,
         islandExtraWidth: Double = 0,
-        hoverMode: OverlayHoverMode = .dwell
+        hoverMode: OverlayHoverMode = .dwell,
+        screenThemes: [String: LyricsTheme] = [:]
     ) {
         let interactionChanged = self.screenPlacement != screenPlacement || hoverState.mode != hoverMode
         self.appearance = appearance
+        self.screenThemes = screenThemes
         self.screenPlacement = screenPlacement
         self.verticalOffset = CGFloat(verticalOffset)
         self.islandExtraWidth = CGFloat(max(0, islandExtraWidth))
@@ -159,19 +168,34 @@ final class NotchOverlayController {
         isLoadingLyrics: Bool = false,
         syncStatusText: String? = nil,
         trackOffsetSeconds: Double = 0,
-        hasTrackOffset: Bool = false
+        hasTrackOffset: Bool = false,
+        reservesTranslationSpace: Bool = false,
+        recoveryActions: [LyricsRecoveryAction] = [],
+        isImportingLyrics: Bool = false
     ) {
         let layoutChanged = self.islandMode != islandMode || self.expandLocked != expandLocked
-        let hadVisibleTranslation = hasVisibleTranslation
+        let hadTranslationSpace = hasTranslationSpace
+        let hadRecoveryActions = !self.recoveryActions.isEmpty
         latestTrack = track
         latestLines = lines
         latestPosition = position
+        if islandMode == .collapsed, !isLoadingLyrics, !isImportingLyrics,
+           lyricsAvailability == .synced || lyricsAvailability == .plain,
+           let index = LyricLine.activeIndex(in: lines, at: position) {
+            collapsedLyricText = lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            collapsedLyricText = nil
+            collapsedLyricHeightCache = nil
+        }
         latestAvailability = lyricsAvailability
         latestStatus = statusMessage
         latestSource = playerSource
         latestArtwork = artwork
         self.lyricAccent = lyricAccent
         self.translationText = translationText
+        self.reservesTranslationSpace = reservesTranslationSpace
+        self.recoveryActions = recoveryActions
+        self.isImportingLyrics = isImportingLyrics
         self.isLoadingLyrics = isLoadingLyrics
         self.syncStatusText = syncStatusText
         self.trackOffsetSeconds = trackOffsetSeconds
@@ -182,7 +206,7 @@ final class NotchOverlayController {
             applyMousePolicy()
         }
         if isVisible {
-            if hadVisibleTranslation != hasVisibleTranslation {
+            if hadTranslationSpace != hasTranslationSpace || hadRecoveryActions != !recoveryActions.isEmpty {
                 reposition()
                 refreshMouseEventPassthrough()
             }
@@ -210,7 +234,7 @@ final class NotchOverlayController {
         refreshMouseEventPassthrough()
     }
 
-    /// The panel canvas is always **expanded-sized** (for morph animation). When
+    /// The panel canvas is always expanded-sized. When
     /// `ignoresMouseEvents == false`, that whole rectangle steals clicks from apps
     /// below — disastrous with 「維持展開」. Only accept mouse while the cursor is
     /// actually over the *visual* island; empty canvas always passes through.
@@ -314,8 +338,6 @@ final class NotchOverlayController {
             // Click on notch opens immediately (no dwell).
             if target.contains(loc) {
                 hoverTask?.cancel()
-                // Clear explicit-collapse suppression before honoring a new click.
-                onHoverChanged?(false)
                 onHoverChanged?(hoverState.click(inside: true))
             }
         case .expanded:
@@ -325,6 +347,12 @@ final class NotchOverlayController {
                 onHoverChanged?(hoverState.click(inside: false))
             }
         }
+    }
+
+    func dismissHover() {
+        hoverTask?.cancel()
+        hoverTask = nil
+        hoverState.dismiss()
     }
 
     private func resetHoverInteraction(mode: OverlayHoverMode? = nil) {
@@ -367,28 +395,48 @@ final class NotchOverlayController {
             deviceNotch: screen.lyrinotchSize,
             islandExtraWidth: islandExtraWidth,
             showAdjacentLines: appearance.showAdjacentLines,
-            hasTranslation: hasVisibleTranslation,
+            hasTranslation: hasTranslationSpace,
             fontSize: appearance.fontSize,
-            showTimingControls: appearance.showTimingControls
+            showTimingControls: appearance.showTimingControls,
+            showsRecoveryActions: !recoveryActions.isEmpty,
+            collapsedNotchLyricHeight: collapsedNotchLyricHeight(deviceNotch: screen.lyrinotchSize)
         )
     }
 
-    /// Transparent canvas large enough for the **expanded** island so SwiftUI can
-    /// spring-morph without the NSPanel resizing (reference-app style silkiness).
+    private func collapsedNotchLyricHeight(deviceNotch: CGSize) -> CGFloat {
+        guard presentationStyle == .notchIsland, islandMode == .collapsed,
+              let text = collapsedLyricText, !text.isEmpty else {
+            return IslandVisualGeometry.collapsedLyricLipHeight
+        }
+        if let cache = collapsedLyricHeightCache,
+           cache.text == text, cache.device == deviceNotch,
+           cache.extra == islandExtraWidth, cache.font == appearance.fontSize {
+            return cache.height
+        }
+        let height = IslandVisualGeometry.collapsedNotchLyricLayout(
+            text: text, deviceNotch: deviceNotch,
+            islandExtraWidth: islandExtraWidth, fontSize: appearance.fontSize
+        ).height
+        collapsedLyricHeightCache = (text, deviceNotch, islandExtraWidth, appearance.fontSize, height)
+        return height
+    }
+
+    /// Keep the transparent canvas large enough to expand without resizing the NSPanel.
     private func contentSize(on screen: NSScreen) -> CGSize {
         IslandVisualGeometry.contentSize(
             presentation: presentationStyle,
             deviceNotch: screen.lyrinotchSize,
             islandExtraWidth: islandExtraWidth,
             showAdjacentLines: appearance.showAdjacentLines,
-            hasTranslation: hasVisibleTranslation,
+            hasTranslation: hasTranslationSpace,
             fontSize: appearance.fontSize,
-            showTimingControls: appearance.showTimingControls
+            showTimingControls: appearance.showTimingControls,
+            showsRecoveryActions: !recoveryActions.isEmpty
         )
     }
 
-    private var hasVisibleTranslation: Bool {
-        translationText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    private var hasTranslationSpace: Bool {
+        reservesTranslationSpace || translationText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     // MARK: - Panel
@@ -396,7 +444,7 @@ final class NotchOverlayController {
     private func ensurePanel() {
         if panel != nil { return }
 
-        let screen = currentScreen() ?? NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = currentScreen() ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let frame = windowFrame(for: screen)
 
         let panel = NotchPanel(
@@ -408,6 +456,7 @@ final class NotchOverlayController {
 
         let renderer = NotchOverlayRenderer(
             content: makeContent(
+                screen: screen,
                 deviceNotch: screen.lyrinotchSize,
                 hasNotch: screen.hasPhysicalNotch,
                 style: presentationStyle
@@ -439,6 +488,7 @@ final class NotchOverlayController {
         let notch = screen?.lyrinotchSize ?? CGSize(width: 180, height: 32)
         let hasNotch = screen.map { NotchGeometry.isNotchedDisplay($0) } ?? false
         renderer?.update(makeContent(
+            screen: screen,
             deviceNotch: notch,
             hasNotch: hasNotch,
             style: presentationStyle
@@ -446,32 +496,42 @@ final class NotchOverlayController {
     }
 
     private func makeContent(
+        screen: NSScreen?,
         deviceNotch: CGSize,
         hasNotch: Bool,
         style: OverlayPresentationStyle
     ) -> NotchOverlayContent {
-        NotchOverlayContent(
+        var resolved = appearance
+        if let screen {
+            resolved.theme = screen.lyricsTheme(in: screenThemes, fallback: appearance.theme)
+        }
+        // A hidden renderer doesn't receive ordinary playback updates. Drop
+        // its old snapshot now, then rebuild from the model when shown.
+        return NotchOverlayContent(
             isPresentationActive: isVisible,
-            track: latestTrack,
-            lines: latestLines,
+            track: isVisible ? latestTrack : .empty,
+            lines: isVisible ? latestLines : [],
             position: latestPosition,
             lyricsAvailability: latestAvailability,
-            appearance: appearance,
-            statusMessage: latestStatus,
+            appearance: resolved,
+            statusMessage: isVisible ? latestStatus : nil,
             islandMode: islandMode,
             deviceNotchSize: deviceNotch,
             hasPhysicalNotch: hasNotch,
             presentationStyle: style,
             expandLocked: expandLocked,
             playerSource: latestSource,
-            artwork: latestArtwork,
+            artwork: isVisible ? latestArtwork : nil,
             lyricAccent: lyricAccent,
             islandExtraWidth: islandExtraWidth,
-            translationText: translationText,
+            translationText: isVisible ? translationText : nil,
             isLoadingLyrics: isLoadingLyrics,
             syncStatusText: syncStatusText,
             trackOffsetSeconds: trackOffsetSeconds,
-            hasTrackOffset: hasTrackOffset
+            hasTrackOffset: hasTrackOffset,
+            reservesTranslationSpace: reservesTranslationSpace,
+            recoveryActions: recoveryActions,
+            isImportingLyrics: isImportingLyrics
         )
     }
 
@@ -485,7 +545,8 @@ final class NotchOverlayController {
             onRefreshLyrics: { [weak self] in self?.onRefreshLyrics?() },
             onNudgeTrackOffset: { [weak self] delta in self?.onNudgeTrackOffset?(delta) },
             onResetTrackOffset: { [weak self] in self?.onResetTrackOffset?() },
-            onToggleTimingControls: { [weak self] in self?.onToggleTimingControls?() }
+            onToggleTimingControls: { [weak self] in self?.onToggleTimingControls?() },
+            onRecoverLyrics: { [weak self] in self?.onRecoverLyrics?($0) }
         )
     }
 

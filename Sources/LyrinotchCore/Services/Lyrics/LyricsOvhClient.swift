@@ -17,13 +17,13 @@ public enum LyricsOvhError: Error, LocalizedError, Sendable, Equatable {
 /// Plain-text lyrics from the free lyrics.ovh API.
 /// Docs: `GET https://api.lyrics.ovh/v1/{artist}/{title}`
 public struct LyricsOvhClient: LyricsFetching {
-    private let session: URLSession
+    let session: URLSession
     private let userAgent: String
     private let baseURL: URL
     private let maximumResponseBytes: Int
 
     public init(
-        session: URLSession = .shared,
+        session: URLSession = MediaNetworking.session,
         userAgent: String = "Lyrinotch/1.0 (macOS; personal)",
         baseURL: URL = URL(string: "https://api.lyrics.ovh/v1")!,
         maximumResponseBytes: Int = LyricsInputLimits.maximumNetworkResponseBytes
@@ -64,16 +64,29 @@ public struct LyricsOvhClient: LyricsFetching {
     }
 
     private func fetchOnce(artist: String, title: String) async throws -> LyricsSnapshot? {
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanArtist.isEmpty, !cleanTitle.isEmpty,
+              cleanArtist != ".", cleanArtist != "..",
+              cleanTitle != ".", cleanTitle != ".."
+        else { return nil }
+
         // `/`, `?`, and `#` belong to the artist/title, not the URL structure.
         let forbidden = CharacterSet(charactersIn: "/?#%")
         let allowed = CharacterSet.urlPathAllowed.subtracting(forbidden)
-        guard let aEnc = artist.addingPercentEncoding(withAllowedCharacters: allowed),
-              let tEnc = title.addingPercentEncoding(withAllowedCharacters: allowed)
+        guard let aEnc = cleanArtist.addingPercentEncoding(withAllowedCharacters: allowed),
+              let tEnc = cleanTitle.addingPercentEncoding(withAllowedCharacters: allowed),
+              aEnc != ".", aEnc != "..", tEnc != ".", tEnc != ".."
         else {
             throw LyricsOvhError.invalidURL
         }
         let root = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(root)/\(aEnc)/\(tEnc)") else {
+            throw LyricsOvhError.invalidURL
+        }
+        let basePrefix = baseURL.standardized.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let resolvedPath = url.standardized.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard basePrefix.isEmpty || resolvedPath.hasPrefix(basePrefix + "/") else {
             throw LyricsOvhError.invalidURL
         }
         var request = URLRequest(url: url)

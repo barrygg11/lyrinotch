@@ -117,6 +117,7 @@ enum MenuBarIcon {
             )
         }
 
+        #if DEBUG
         // Absolute paths used by local `swift build` (debug + release).
         let homeBuild = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // App/
@@ -132,6 +133,7 @@ enum MenuBarIcon {
             addFromBundle(Bundle(url: bundleURL))
             add(bundleURL.appendingPathComponent("\(resourceName).png"))
         }
+        #endif
 
         return urls
     }

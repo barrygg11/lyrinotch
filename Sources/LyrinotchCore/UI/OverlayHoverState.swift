@@ -49,6 +49,12 @@ public struct OverlayHoverState: Sendable {
         return pendingExpanded
     }
 
+    /// Cancel a pending dwell without forgetting the current pointer region.
+    /// Motion inside the same region stays inert until a genuine new entry.
+    package mutating func dismiss() {
+        deadline = nil
+    }
+
     public mutating func reset(mode: OverlayHoverMode? = nil) {
         if let mode { self.mode = mode }
         pointerIsInside = nil

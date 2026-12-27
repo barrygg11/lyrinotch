@@ -34,8 +34,20 @@ public actor NowPlayingService {
 
     /// Full snapshot: prefers a playing track from either player.
     public func snapshot(
-        preferredSource: MusicPlayerSource? = nil
+        preferredSource: MusicPlayerSource? = nil,
+        runningSources: Set<MusicPlayerSource> = Set(MusicPlayerSource.allCases)
     ) async -> NowPlayingSnapshot {
+        // A local process check can exclude a player even when the other
+        // player is paused, slow, or not the one preferred in Settings.
+        guard !runningSources.isEmpty else {
+            activeSource = nil
+            return .playerNotRunning
+        }
+        if runningSources.count == 1, let source = runningSources.first {
+            let result = await fetch(source)
+            remember(result)
+            return result
+        }
         if let primarySource = preferredSource ?? activeSource {
             let combined = await fetchStickyPair(
                 primarySource: primarySource,

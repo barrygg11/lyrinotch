@@ -4,19 +4,30 @@ import Foundation
 public actor TranslationService {
     public static let shared = TranslationService()
 
-    private var cache: [String: String] = [:]
-    private let session: URLSession
+    private struct CacheEntry {
+        var text: String
+        var accessOrdinal: UInt64
+    }
+
+    private var cache: [String: CacheEntry] = [:]
+    private var accessOrdinal: UInt64 = 0
+    private var cacheGeneration = UUID()
+    private let maximumCacheEntries: Int
+    nonisolated let session: URLSession
     private let maximumResponseBytes: Int
 
     public init(
-        session: URLSession = .shared,
-        maximumResponseBytes: Int = 128_000
+        session: URLSession = MediaNetworking.session,
+        maximumResponseBytes: Int = 128_000,
+        maximumCacheEntries: Int = 200
     ) {
         self.session = session
         self.maximumResponseBytes = max(1, maximumResponseBytes)
+        self.maximumCacheEntries = max(1, maximumCacheEntries)
     }
 
     public func clearCache() {
+        cacheGeneration = UUID()
         cache.removeAll(keepingCapacity: false)
     }
 
@@ -36,12 +47,20 @@ public actor TranslationService {
         else { return nil }
 
         let key = "\(target)|\(trimmed)"
-        if let cached = cache[key] { return cached }
+        if var cached = cache[key] {
+            accessOrdinal &+= 1
+            cached.accessOrdinal = accessOrdinal
+            cache[key] = cached
+            return cached.text
+        }
+        let generation = cacheGeneration
 
-        // Detect rough source: ja if kana, zh if CJK, else auto.
+        // Check kana and Hangul before the shared Han ideographs.
         let source: String
         if TrackQueryNormalizer.looksJapanese(trimmed) {
             source = "ja"
+        } else if TrackQueryNormalizer.containsHangul(trimmed) {
+            source = "ko"
         } else if TrackQueryNormalizer.containsCJKIdeograph(trimmed) {
             source = "zh-CN"
         } else {
@@ -72,11 +91,13 @@ public actor TranslationService {
             let http = loaded.response
             guard
                   http.url?.scheme?.lowercased() == "https",
+                  http.url?.host?.lowercased() == "api.mymemory.translated.net",
                   (200..<300).contains(http.statusCode),
                   http.expectedContentLength <= 0
                     || http.expectedContentLength <= Int64(maximumResponseBytes),
                   data.count <= maximumResponseBytes,
-                  !Task.isCancelled
+                  !Task.isCancelled,
+                  generation == cacheGeneration
             else {
                 return nil
             }
@@ -90,10 +111,12 @@ public actor TranslationService {
             guard !out.isEmpty, out.lowercased() != trimmed.lowercased() else { return nil }
             // MyMemory free tier may return quota messages — ignore those.
             if out.localizedCaseInsensitiveContains("MYMEMORY WARNING") { return nil }
-            cache[key] = out
-            if cache.count > 200 {
-                cache.removeAll(keepingCapacity: true)
+            if cache[key] == nil, cache.count >= maximumCacheEntries,
+               let oldest = cache.min(by: { $0.value.accessOrdinal < $1.value.accessOrdinal }) {
+                cache.removeValue(forKey: oldest.key)
             }
+            accessOrdinal &+= 1
+            cache[key] = CacheEntry(text: out, accessOrdinal: accessOrdinal)
             return out
         } catch {
             return nil

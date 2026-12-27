@@ -15,7 +15,7 @@ final class OverlayAppearanceTests: XCTestCase {
     func testIslandHUDDefaults() {
         let d = OverlayAppearance.default
         XCTAssertEqual(d.opacity, 0.88, accuracy: 0.001)
-        XCTAssertEqual(d.fontSize, 15, accuracy: 0.001)
+        XCTAssertEqual(d.fontSize, 24, accuracy: 0.001)
         XCTAssertFalse(d.showTrackTitle)
         XCTAssertFalse(d.showAdjacentLines)
         XCTAssertTrue(d.clickThrough)
@@ -25,6 +25,15 @@ final class OverlayAppearanceTests: XCTestCase {
         XCTAssertFalse(d.usesLiquidGlass(for: .notchIsland))
         XCTAssertFalse(d.usesLiquidGlass(for: .floatingHUD))
         XCTAssertEqual(d.glassVariant, .tinted)
+    }
+
+    func testMissingFontSizeUsesNewDefaultAndExplicitSizeIsPreserved() throws {
+        let decoder = JSONDecoder()
+        let noSize = try decoder.decode(OverlayAppearance.self, from: Data(#"{}"#.utf8))
+        let saved = try decoder.decode(OverlayAppearance.self, from: Data(#"{"fontSize":15}"#.utf8))
+
+        XCTAssertEqual(noSize.fontSize, 24)
+        XCTAssertEqual(saved.fontSize, 15)
     }
 
     func testLiquidGlassPerPresentation() {

@@ -15,14 +15,14 @@ public enum NetEaseLyricsError: Error, LocalizedError, Sendable, Equatable {
 /// Unofficial NetEase Cloud Music search + lyric endpoints (best-effort, no API key).
 /// Strong coverage for CJK TV themes / J-pop that LRCLIB often misses.
 public struct NetEaseLyricsClient: LyricsFetching {
-    private let session: URLSession
+    let session: URLSession
     private let userAgent: String
     private let maxAutomaticSearches: Int
     private let maxAutomaticLyricRequests: Int
     private let maximumResponseBytes: Int
 
     public init(
-        session: URLSession = .shared,
+        session: URLSession = MediaNetworking.session,
         userAgent: String = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
         maxAutomaticSearches: Int = 5,
         maxAutomaticLyricRequests: Int = 4,

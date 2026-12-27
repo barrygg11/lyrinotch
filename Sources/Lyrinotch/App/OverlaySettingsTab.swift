@@ -24,10 +24,19 @@ enum ScreenPickerSelection: Hashable {
     }
 }
 
-/// UI mode is separate from the stored device identity. Legacy notched mode is
-/// retained until the user explicitly chooses a different placement.
-enum ScreenModeSelection: Hashable {
-    case mainDisplay, mouseCursor, fixed, preferNotched
+/// A fixed display has a separate device picker. Every mode remains selectable
+/// after changing modes or disconnecting a display.
+enum ScreenModeSelection: Hashable, CaseIterable {
+    case mainDisplay, preferNotched, mouseCursor, fixed
+
+    var titleKey: String {
+        switch self {
+        case .mainDisplay: "screen.follow_main"
+        case .preferNotched: "screen.notched"
+        case .mouseCursor: "screen.mouse"
+        case .fixed: "screen.fixed"
+        }
+    }
 
     init(_ placement: ScreenPlacement) {
         switch placement {
@@ -42,6 +51,7 @@ enum ScreenModeSelection: Hashable {
 @MainActor
 struct OverlaySettingsTab: View {
     @Bindable var model: AppModel
+    @Environment(\.settingsFocus) private var settingsFocus
     @State private var connectedScreens: [NSScreen] = NSScreen.screens
     @State private var macModelName: String?
     @State private var targetDisplayID: UInt32?
@@ -50,22 +60,20 @@ struct OverlaySettingsTab: View {
     @State private var isAdvancedLayoutExpanded = false
 
     var body: some View {
-        Form {
-            Section(L10n.t("section.screen")) {
-                Toggle(L10n.t("toggle.show_overlay"), isOn: overlayVisibleBinding)
+        SettingsPage(title: L10n.t(SettingsTab.overlay.titleKey)) {
+            SettingsSection(L10n.t("section.screen")) {
+                SettingsToggle(L10n.t("toggle.show_overlay"), isOn: overlayVisibleBinding)
 
-                Picker(L10n.t("picker.screen_mode"), selection: screenModeBinding) {
-                    Text(L10n.t("screen.follow_main")).tag(ScreenModeSelection.mainDisplay)
-                    Text(L10n.t("screen.mouse")).tag(ScreenModeSelection.mouseCursor)
-                    Text(L10n.t("screen.fixed")).tag(ScreenModeSelection.fixed)
-                        .disabled(connectedScreens.isEmpty && screenModeBinding.wrappedValue != .fixed)
-                    if case .preferNotched = model.preferences.screenPlacement {
-                        Text(L10n.t("screen.notched")).tag(ScreenModeSelection.preferNotched)
+                SettingsPicker(L10n.t("picker.screen_mode"), selection: screenModeBinding) {
+                    ForEach(ScreenModeSelection.allCases, id: \.self) { mode in
+                        Text(L10n.t(mode.titleKey))
+                            .tag(mode)
+                            .disabled(mode == .fixed && connectedScreens.isEmpty && screenModeBinding.wrappedValue != .fixed)
                     }
                 }
 
                 if case .specific = model.preferences.screenPlacement {
-                    Picker(L10n.t("picker.screen"), selection: screenPlacementBinding) {
+                    SettingsPicker(L10n.t("picker.screen"), selection: screenPlacementBinding) {
                         ForEach(connectedScreens, id: \.lyrinotchDisplayID) { screen in
                             Text(screen.lyrinotchPickerLabel(modelName: macModelName))
                                 .tag(ScreenPickerSelection.specific(displayID: screen.lyrinotchDisplayID))
@@ -88,11 +96,14 @@ struct OverlaySettingsTab: View {
                     SettingsHelpText(L10n.t(messageKey))
                 }
 
-                Toggle(L10n.t("toggle.hide_fullscreen"), isOn: hideInFullscreenBinding)
+                SettingsToggle(L10n.t("toggle.hide_fullscreen"), isOn: hideInFullscreenBinding)
             }
+            .id("section.screen")
 
-            Section(L10n.t("section.behavior")) {
-                Picker(L10n.t("picker.resting_mode"), selection: preferExpandedBinding) {
+            desktopLyricsSection
+
+            SettingsSection(L10n.t("section.behavior")) {
+                SettingsPicker(L10n.t("picker.resting_mode"), selection: preferExpandedBinding) {
                     Text(L10n.t("mode.auto_collapse")).tag(false)
                     Text(L10n.t("mode.keep_expanded")).tag(true)
                 }
@@ -101,7 +112,7 @@ struct OverlaySettingsTab: View {
                 SettingsHelpText(L10n.t("help.resting_mode"))
 
                 if !model.preferences.preferExpanded {
-                    Picker(L10n.t("hover.mode.label"), selection: Binding(
+                    SettingsPicker(L10n.t("hover.mode.label"), selection: Binding(
                         get: { model.preferences.overlayHoverMode },
                         set: { model.setOverlayHoverMode($0) }
                     )) {
@@ -110,31 +121,31 @@ struct OverlaySettingsTab: View {
                         }
                     }
                     SettingsHelpText(L10n.t("hover.mode.help"))
-                }
-
-                if !model.preferences.preferExpanded {
-                    Toggle(
+                    SettingsToggle(
                         L10n.t("toggle.expand_on_track_change"),
                         isOn: expandOnTrackChangeBinding
                     )
                 }
             }
+            .id("section.behavior")
 
-            Section(L10n.t("section.expanded_content")) {
-                Toggle(L10n.t("toggle.show_track_title"), isOn: showTrackTitleBinding)
-                Toggle(L10n.t("toggle.show_adjacent"), isOn: showAdjacentBinding)
-                Toggle(L10n.t("toggle.show_timing_controls"), isOn: Binding(
+            SettingsSection(L10n.t("section.interaction")) {
+                SettingsToggle(L10n.t("toggle.click_through"), isOn: clickThroughBinding)
+                SettingsHelpText(L10n.t("help.click_through"))
+            }
+            .id("section.interaction")
+
+            SettingsSection(L10n.t("section.expanded_content")) {
+                SettingsToggle(L10n.t("toggle.show_track_title"), isOn: showTrackTitleBinding)
+                SettingsToggle(L10n.t("toggle.show_adjacent"), isOn: showAdjacentBinding)
+                SettingsToggle(L10n.t("toggle.show_timing_controls"), isOn: Binding(
                     get: { model.appearance.showTimingControls },
                     set: { model.setShowTimingControls($0) }
                 ))
             }
+            .id("section.expanded_content")
 
-            Section(L10n.t("section.interaction")) {
-                Toggle(L10n.t("toggle.click_through"), isOn: clickThroughBinding)
-                SettingsHelpText(L10n.t("help.click_through"))
-            }
-
-            Section {
+            SettingsSection {
                 DisclosureGroup(
                     isExpanded: $isAdvancedLayoutExpanded,
                     content: {
@@ -162,9 +173,11 @@ struct OverlaySettingsTab: View {
                     }
                 )
             }
+            .id("section.layout")
         }
-        .formStyle(.grouped)
-        .padding()
+        .onChange(of: settingsFocus, initial: true) { _, value in
+            if value?.sectionKey == "section.layout" { isAdvancedLayoutExpanded = true }
+        }
         .task {
             macModelName = await MacHardwareInfoProvider.shared.modelName()
         }
@@ -187,6 +200,40 @@ struct OverlaySettingsTab: View {
         ) { _ in
             refreshConnectedScreens()
         }
+    }
+
+    private var desktopLyricsSection: some View {
+        SettingsSection(L10n.t("floating_lyrics.section")) {
+            SettingsToggle(L10n.t("floating_lyrics.show"), isOn: Binding(
+                get: { model.preferences.showsFloatingLyricsWindow },
+                set: { model.setFloatingLyricsWindowVisible($0) }
+            ))
+            if model.preferences.showsFloatingLyricsWindow {
+                SettingsToggle(L10n.t("floating_lyrics.lock"), isOn: Binding(
+                    get: { model.preferences.floatingLyricsLocked },
+                    set: { model.setFloatingLyricsLocked($0) }
+                ))
+                SettingsHelpText(L10n.t(
+                    model.preferences.floatingLyricsLocked ? "floating_lyrics.lock_help" : "floating_lyrics.drag_help"
+                ))
+                HStack(spacing: 8) {
+                    Button(L10n.t("floating_lyrics.reset_position")) {
+                        model.resetFloatingLyricsWindowPosition()
+                    }
+                    .disabled(model.preferences.floatingLyricsWindowPosition == nil)
+                    Button(L10n.t("floating_lyrics.reset_size")) {
+                        model.resetFloatingLyricsWindowSize()
+                    }
+                    .disabled(model.preferences.floatingLyricsWindowSize == nil)
+                }
+            }
+            Button {
+                model.openAppearanceSettings(for: .desktop)
+            } label: {
+                Label(L10n.t("floating_lyrics.appearance"), systemImage: "paintbrush")
+            }
+        }
+        .id("floating_lyrics.section")
     }
 
     private var isDefaultLayout: Bool {

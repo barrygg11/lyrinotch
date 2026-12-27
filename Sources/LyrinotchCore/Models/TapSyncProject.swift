@@ -93,6 +93,13 @@ public struct TapSyncProject: Codable, Equatable, Sendable {
 
     public var canUndo: Bool { !undoStack.isEmpty }
 
+    /// Restoring an archived project is a new edit for eviction purposes.
+    public func restored(at date: Date = Date()) -> Self {
+        var copy = self
+        copy.updatedAt = date
+        return copy
+    }
+
     /// Returns the first usable, unanchored row after `lineIndex`.
     public func nextUnanchoredLineIndex(after lineIndex: Int = -1) -> Int? {
         let anchored = Set(anchors.map(\.lineIndex))

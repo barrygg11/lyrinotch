@@ -25,14 +25,16 @@ public enum AudioOutputProbe {
     /// CoreAudio cannot provide a UID, this falls back to the existing route
     /// value so callers always receive a non-empty, persistable identity.
     public static func defaultOutputIdentity() -> String {
+        currentOutput().identity
+    }
+
+    private static func currentOutput() -> (route: Route, identity: String) {
         guard let deviceID = defaultOutputDeviceID() else {
-            return Route.unknown.rawValue
+            return (.unknown, Route.unknown.rawValue)
         }
 
-        return outputIdentity(
-            deviceUID: deviceUID(for: deviceID),
-            fallbackRoute: outputRoute(for: deviceID)
-        )
+        let route = outputRoute(for: deviceID)
+        return (route, outputIdentity(deviceUID: deviceUID(for: deviceID), fallbackRoute: route))
     }
 
     /// A stable identity for the current default input device used by mic
@@ -49,10 +51,31 @@ public enum AudioOutputProbe {
     /// Both ends matter: changing either the playback device or the microphone
     /// can change the measured latency.
     public static func defaultCalibrationEnvironmentIdentity() -> String {
-        calibrationEnvironmentIdentity(
-            outputIdentity: defaultOutputIdentity(),
+        defaultCalibrationEnvironment().identity
+    }
+
+    /// Use the same output sample for speaker eligibility and device identity.
+    public static func defaultCalibrationEnvironment() -> (route: Route, identity: String) {
+        let output = currentOutput()
+        let identity = calibrationEnvironmentIdentity(
+            outputIdentity: output.identity,
             inputIdentity: defaultInputIdentity()
         )
+        return (output.route, identity)
+    }
+
+    /// The persisted fallback describes a missing input. It cannot establish
+    /// that two recordings would use the same microphone.
+    public static func defaultMicrophoneEnvironment() -> (route: Route, identity: String?) {
+        let output = currentOutput()
+        return (output.route, microphoneIdentity(
+            outputIdentity: output.identity, inputIdentity: defaultInputIdentity()
+        ))
+    }
+
+    static func microphoneIdentity(outputIdentity: String, inputIdentity: String) -> String? {
+        guard inputIdentity != unknownInput else { return nil }
+        return calibrationEnvironmentIdentity(outputIdentity: outputIdentity, inputIdentity: inputIdentity)
     }
 
     static func outputIdentity(deviceUID: String?, fallbackRoute: Route) -> String {
@@ -65,10 +88,12 @@ public enum AudioOutputProbe {
         return fallbackRoute.rawValue
     }
 
+    private static let unknownInput = "unknown-input"
+
     static func inputIdentity(deviceUID: String?) -> String {
-        guard let deviceUID else { return "unknown-input" }
+        guard let deviceUID else { return unknownInput }
         let normalizedUID = deviceUID.trimmingCharacters(in: .whitespacesAndNewlines)
-        return normalizedUID.isEmpty ? "unknown-input" : normalizedUID
+        return normalizedUID.isEmpty ? unknownInput : normalizedUID
     }
 
     static func calibrationEnvironmentIdentity(
@@ -176,12 +201,7 @@ public enum AudioOutputProbe {
 
     /// Mic onset calibration is only reliable with open speakers.
     public static var micCalibrationLikelyUseful: Bool {
-        switch defaultOutputRoute() {
-        case .speakers, .unknown:
-            // unknown: allow attempt; quiet gate will skip if no bleed.
-            return true
-        case .headphones, .bluetooth:
-            return false
-        }
+        let environment = defaultMicrophoneEnvironment()
+        return environment.route == .speakers && environment.identity != nil
     }
 }

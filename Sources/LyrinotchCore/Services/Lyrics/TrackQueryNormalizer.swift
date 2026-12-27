@@ -280,6 +280,10 @@ public enum TrackQueryNormalizer {
         string.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
     }
 
+    static func containsHangul(_ string: String) -> Bool {
+        string.unicodeScalars.contains { (0xAC00...0xD7AF).contains($0.value) }
+    }
+
     /// Mostly Latin letters (English / romanization lyric dumps).
     public static func looksMostlyLatin(_ string: String) -> Bool {
         var letters = 0

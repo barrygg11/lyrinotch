@@ -14,8 +14,10 @@ struct UpdateSettingsSection: View {
     @State private var installProgress = 0.0
 
     var body: some View {
-        Section(L10n.t("section.updates")) {
-            LabeledContent(L10n.t("settings.current_version")) {
+        SettingsSection(L10n.t("section.updates")) {
+            SettingsRow {
+                Text(L10n.t("settings.current_version"))
+            } control: {
                 Text(AppInfo.versionWithBuild)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -36,7 +38,7 @@ struct UpdateSettingsSection: View {
 
             if let statusMessage {
                 Text(statusMessage)
-                    .font(.caption)
+                    .font(SettingsTheme.detail)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)

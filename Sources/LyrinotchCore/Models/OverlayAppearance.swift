@@ -6,6 +6,8 @@ import CoreGraphics
 
 /// Visual preferences for the notch lyrics overlay (Island HUD defaults).
 public struct OverlayAppearance: Sendable, Equatable {
+    public static let defaultFontSize: Double = 24
+
     /// Background strength (0…1). Glass tint density or classic scrim strength.
     public var opacity: Double
     /// Primary lyric font size in points.
@@ -23,17 +25,21 @@ public struct OverlayAppearance: Sendable, Equatable {
     public var glassVariant: LiquidGlassVariant
     /// Keep the single-track timing toolbar visible below playback controls.
     public var showTimingControls: Bool
+    public var theme: LyricsTheme
+    public var highlightsWords: Bool
 
     public init(
         opacity: Double = 0.88,
-        fontSize: Double = 15,
+        fontSize: Double = OverlayAppearance.defaultFontSize,
         showTrackTitle: Bool = false,
         showAdjacentLines: Bool = false,
         clickThrough: Bool = true,
         liquidGlassOnNotch: Bool = false,
         liquidGlassOnFloating: Bool = false,
         glassVariant: LiquidGlassVariant = .tinted,
-        showTimingControls: Bool = false
+        showTimingControls: Bool = false,
+        theme: LyricsTheme = .classic,
+        highlightsWords: Bool = true
     ) {
         self.opacity = min(1, max(0.2, opacity))
         self.fontSize = min(24, max(12, fontSize))
@@ -44,6 +50,8 @@ public struct OverlayAppearance: Sendable, Equatable {
         self.liquidGlassOnFloating = liquidGlassOnFloating
         self.glassVariant = glassVariant
         self.showTimingControls = showTimingControls
+        self.theme = theme
+        self.highlightsWords = highlightsWords
     }
 
     public static let `default` = OverlayAppearance()

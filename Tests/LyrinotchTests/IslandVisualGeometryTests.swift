@@ -23,6 +23,44 @@ final class IslandVisualGeometryTests: XCTestCase {
         XCTAssertGreaterThan(translated, compact)
     }
 
+    func testLongEnglishLyricAddsRowsWithoutShrinkingOrWideningTheNotch() {
+        let short = IslandVisualGeometry.collapsedNotchLyricLayout(
+            text: "Here comes the sun", deviceNotch: sampleNotch, islandExtraWidth: 0, fontSize: 20
+        )
+        let long = IslandVisualGeometry.collapsedNotchLyricLayout(
+            text: "When the morning light comes through the window",
+            deviceNotch: sampleNotch, islandExtraWidth: 0, fontSize: 20
+        )
+        let veryLong = IslandVisualGeometry.collapsedNotchLyricLayout(
+            text: "When the morning light comes through the window, I can finally see the city waking up",
+            deviceNotch: sampleNotch, islandExtraWidth: 0, fontSize: 20
+        )
+        XCTAssertEqual(short.lineCount, 1)
+        XCTAssertEqual(long.lineCount, 2)
+        XCTAssertEqual(veryLong.lineCount, 3)
+        XCTAssertEqual(veryLong.fontSize, short.fontSize)
+        XCTAssertGreaterThan(veryLong.height, long.height)
+        XCTAssertEqual(long.fontSize, short.fontSize)
+        XCTAssertGreaterThan(long.height, short.height)
+
+        let visual = IslandVisualGeometry.visualSize(
+            presentation: .notchIsland, mode: .collapsed, deviceNotch: sampleNotch,
+            islandExtraWidth: 0, showAdjacentLines: false, collapsedNotchLyricHeight: veryLong.height
+        )
+        XCTAssertEqual(visual.width, 269)
+        XCTAssertEqual(visual.height, 32 + veryLong.height + 2)
+    }
+
+    func testExpandedNotchReservesMoreLyricRoomThanTheFloatingCapsule() {
+        let notch = IslandVisualGeometry.expandedLyricHeight(
+            presentation: .notchIsland, showAdjacentLines: true, hasTranslation: true, fontSize: 24
+        )
+        let floating = IslandVisualGeometry.expandedLyricHeight(
+            presentation: .floatingHUD, showAdjacentLines: true, hasTranslation: true, fontSize: 24
+        )
+        XCTAssertGreaterThan(notch, floating)
+    }
+
     func testNotchCollapsedWidthIncludesWingsAndExtra() {
         let base = IslandVisualGeometry.closedNotchTotalWidth(
             deviceNotch: sampleNotch,

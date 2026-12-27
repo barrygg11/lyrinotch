@@ -5,6 +5,8 @@ public enum GlobalHotKeyAction: UInt32, Codable, CaseIterable, Identifiable, Sen
     case toggleExpand = 2
     case lyricDelayPlus = 3
     case lyricDelayMinus = 4
+    case toggleDesktopLyrics = 5
+    case toggleDesktopLock = 6
 
     public var id: UInt32 { rawValue }
     public var titleKey: String {
@@ -13,6 +15,8 @@ public enum GlobalHotKeyAction: UInt32, Codable, CaseIterable, Identifiable, Sen
         case .toggleExpand: "hotkey.action.expand"
         case .lyricDelayPlus: "hotkey.action.delay_plus"
         case .lyricDelayMinus: "hotkey.action.delay_minus"
+        case .toggleDesktopLyrics: "hotkey.action.desktop"
+        case .toggleDesktopLock: "hotkey.action.desktop_lock"
         }
     }
     public var defaultShortcut: HotKeyShortcut {
@@ -21,6 +25,8 @@ public enum GlobalHotKeyAction: UInt32, Codable, CaseIterable, Identifiable, Sen
         case .toggleExpand: HotKeyShortcut(keyCode: 14, modifiers: [.command, .shift], displayName: "E")
         case .lyricDelayPlus: HotKeyShortcut(keyCode: 30, modifiers: [.command, .shift], displayName: "]")
         case .lyricDelayMinus: HotKeyShortcut(keyCode: 33, modifiers: [.command, .shift], displayName: "[")
+        case .toggleDesktopLyrics: HotKeyShortcut(keyCode: 37, modifiers: [.option, .command, .shift], displayName: "L")
+        case .toggleDesktopLock: HotKeyShortcut(keyCode: 40, modifiers: [.option, .command, .shift], displayName: "K")
         }
     }
     public var shortcut: String { defaultShortcut.displayString }
@@ -69,17 +75,25 @@ public struct HotKeyBindings: Codable, Equatable, Sendable {
     public var toggleExpand: HotKeyShortcut?
     public var lyricDelayPlus: HotKeyShortcut?
     public var lyricDelayMinus: HotKeyShortcut?
+    /// Desktop actions are opt-in. Never claim additional global shortcuts
+    /// when reading a user's original four bindings.
+    public var toggleDesktopLyrics: HotKeyShortcut?
+    public var toggleDesktopLock: HotKeyShortcut?
 
     public init(
         toggleVisibility: HotKeyShortcut? = GlobalHotKeyAction.toggleVisibility.defaultShortcut,
         toggleExpand: HotKeyShortcut? = GlobalHotKeyAction.toggleExpand.defaultShortcut,
         lyricDelayPlus: HotKeyShortcut? = GlobalHotKeyAction.lyricDelayPlus.defaultShortcut,
-        lyricDelayMinus: HotKeyShortcut? = GlobalHotKeyAction.lyricDelayMinus.defaultShortcut
+        lyricDelayMinus: HotKeyShortcut? = GlobalHotKeyAction.lyricDelayMinus.defaultShortcut,
+        toggleDesktopLyrics: HotKeyShortcut? = nil,
+        toggleDesktopLock: HotKeyShortcut? = nil
     ) {
         self.toggleVisibility = toggleVisibility
         self.toggleExpand = toggleExpand
         self.lyricDelayPlus = lyricDelayPlus
         self.lyricDelayMinus = lyricDelayMinus
+        self.toggleDesktopLyrics = toggleDesktopLyrics
+        self.toggleDesktopLock = toggleDesktopLock
     }
     public static let `default` = Self()
 
@@ -90,6 +104,8 @@ public struct HotKeyBindings: Codable, Equatable, Sendable {
             case .toggleExpand: toggleExpand
             case .lyricDelayPlus: lyricDelayPlus
             case .lyricDelayMinus: lyricDelayMinus
+            case .toggleDesktopLyrics: toggleDesktopLyrics
+            case .toggleDesktopLock: toggleDesktopLock
             }
         }
         set {
@@ -98,12 +114,15 @@ public struct HotKeyBindings: Codable, Equatable, Sendable {
             case .toggleExpand: toggleExpand = newValue
             case .lyricDelayPlus: lyricDelayPlus = newValue
             case .lyricDelayMinus: lyricDelayMinus = newValue
+            case .toggleDesktopLyrics: toggleDesktopLyrics = newValue
+            case .toggleDesktopLock: toggleDesktopLock = newValue
             }
         }
     }
 
     private enum CodingKeys: String, CodingKey {
         case toggleVisibility, toggleExpand, lyricDelayPlus, lyricDelayMinus
+        case toggleDesktopLyrics, toggleDesktopLock
     }
 
     public init(from decoder: Decoder) throws {
@@ -111,7 +130,8 @@ public struct HotKeyBindings: Codable, Equatable, Sendable {
         self.init()
         for (key, action): (CodingKeys, GlobalHotKeyAction) in [
             (.toggleVisibility, .toggleVisibility), (.toggleExpand, .toggleExpand),
-            (.lyricDelayPlus, .lyricDelayPlus), (.lyricDelayMinus, .lyricDelayMinus)
+            (.lyricDelayPlus, .lyricDelayPlus), (.lyricDelayMinus, .lyricDelayMinus),
+            (.toggleDesktopLyrics, .toggleDesktopLyrics), (.toggleDesktopLock, .toggleDesktopLock)
         ] where c.contains(key) {
             self[action] = try c.decodeIfPresent(HotKeyShortcut.self, forKey: key)
         }
@@ -123,6 +143,10 @@ public struct HotKeyBindings: Codable, Equatable, Sendable {
         try c.encode(toggleExpand, forKey: .toggleExpand)
         try c.encode(lyricDelayPlus, forKey: .lyricDelayPlus)
         try c.encode(lyricDelayMinus, forKey: .lyricDelayMinus)
+        // Missing desktop keys already decode as disabled. Keep the original
+        // four-key format until a desktop shortcut has actually been enabled.
+        try c.encodeIfPresent(toggleDesktopLyrics, forKey: .toggleDesktopLyrics)
+        try c.encodeIfPresent(toggleDesktopLock, forKey: .toggleDesktopLock)
     }
 }
 

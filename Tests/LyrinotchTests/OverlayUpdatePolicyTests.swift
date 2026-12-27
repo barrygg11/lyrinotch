@@ -2,6 +2,25 @@ import XCTest
 @testable import LyrinotchCore
 
 final class OverlayUpdatePolicyTests: XCTestCase {
+    func testWordUpdatesRespectLineBoundaryOffsetsAndFinalWord() {
+        let timed = LRCParser.parse("[00:00]<00:00.50>A<00:04>B\n[00:03]C<00:03.25>D<00:04>E")
+        func next(_ position: Double, enabled: Bool = true, playing: Bool = true, visible: Bool = true) -> Double? {
+            OverlayUpdatePolicy.nextDelay(
+                isPlaying: playing, isVisible: visible, mode: .collapsed,
+                position: position, lines: timed, availability: .synced, highlightsWords: enabled
+            )
+        }
+        XCTAssertEqual(next(-0.25), 0.75)
+        XCTAssertEqual(next(0.5), 2.5)
+        XCTAssertEqual(next(3), 0.25)
+        XCTAssertEqual(next(3.25), 0.75)
+        XCTAssertNil(next(4))
+        XCTAssertEqual(next(0, enabled: false), 3)
+        XCTAssertNil(next(3, enabled: false))
+        XCTAssertNil(next(3, playing: false))
+        XCTAssertNil(next(3, visible: false))
+    }
+
     private let lines = [
         LyricLine(time: 0, text: "First"),
         LyricLine(time: 4.25, text: ""),
@@ -18,6 +37,19 @@ final class OverlayUpdatePolicyTests: XCTestCase {
         XCTAssertEqual(delay(at: 4.25), 0.25)
         XCTAssertEqual(delay(at: 4.5), 1)
         XCTAssertEqual(delay(at: 8.4) ?? 0, 0.1, accuracy: 0.00001)
+    }
+
+    func testDesktopOnlySkipsInvisibleCountdownAndKeepsWordBoundary() {
+        let fixture = LRCParser.parse("[00:30]<00:30>A<00:30.50>B")
+        func next(_ position: Double) -> Double? {
+            OverlayUpdatePolicy.nextDelay(
+                isPlaying: true, isVisible: true, mode: .collapsed, position: position,
+                lines: fixture, availability: .synced, showsCountdown: false
+            )
+        }
+        XCTAssertEqual(next(0), 30)
+        XCTAssertEqual(next(30), 0.5)
+        XCTAssertNil(next(30.5))
     }
 
     func testNegativeOffsetDoesNotScheduleFromClampedPlayhead() {

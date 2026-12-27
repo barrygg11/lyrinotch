@@ -6,8 +6,8 @@ struct PlayerSettingsTab: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        Form {
-            Section(L10n.t("player.status.current")) {
+        SettingsPage(title: L10n.t(SettingsTab.players.titleKey)) {
+            SettingsSection(L10n.t("player.status.current")) {
                 Label(model.currentPlayerStatusText, systemImage: "music.note")
                 if model.nowPlaying.availability == .ready {
                     Text(model.menuTrackTitle)
@@ -16,9 +16,10 @@ struct PlayerSettingsTab: View {
                         .lineLimit(2)
                 }
             }
+            .id("player.status.current")
 
-            Section(L10n.t("player.preference.section")) {
-                Picker(
+            SettingsSection(L10n.t("player.preference.section")) {
+                SettingsPicker(
                     L10n.t("player.preference.label"),
                     selection: Binding(
                         get: { model.preferences.playerSelectionPreference },
@@ -31,11 +32,10 @@ struct PlayerSettingsTab: View {
                 }
                 SettingsHelpText(L10n.t("player.preference.help"))
             }
+            .id("player.preference.section")
 
             AutomationPermissionsSection(errorMessage: playerErrorMessage)
         }
-        .formStyle(.grouped)
-        .padding()
     }
 
     private var playerErrorMessage: String? {

@@ -48,7 +48,7 @@ struct SupportView: View {
                     switch outcome {
                     case .openedWeb: bugReportHint = L10n.t("bug.opened_web")
                     case .openedMail: bugReportHint = L10n.t("bug.opened_mail")
-                    case .copiedOnly: bugReportHint = L10n.t("bug.copied_only")
+                    case .openFailed: bugReportHint = L10n.t("bug.open_failed")
                     }
                 } label: {
                     Label(L10n.t("support.report_bug"), systemImage: "ladybug.fill")

@@ -72,10 +72,89 @@ public enum ScreenPlacement: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Keep the original macOS coordinates for older builds. New saves also
+/// remember the display and the fraction of available movement on each axis.
+public struct FloatingLyricsWindowPosition: Codable, Sendable, Equatable {
+    public struct Anchor: Codable, Sendable, Equatable {
+        public let displayID: String
+        public let relativeX: Double
+        public let relativeY: Double
+
+        public init(displayID: String, relativeX: Double, relativeY: Double) {
+            self.displayID = displayID
+            self.relativeX = relativeX
+            self.relativeY = relativeY
+        }
+    }
+
+    public let x: Double
+    public let y: Double
+    public let anchor: Anchor?
+
+    public init(x: Double, y: Double, anchor: Anchor? = nil) {
+        self.x = x
+        self.y = y
+        self.anchor = anchor
+    }
+}
+
+/// User-selected size of the separate desktop lyric panel in macOS points.
+public struct FloatingLyricsWindowSize: Codable, Sendable, Equatable {
+    public let width: Double
+    public let height: Double
+
+    public init(width: Double, height: Double) {
+        self.width = width
+        self.height = height
+    }
+}
+
+public enum FloatingLyricsFont: String, Codable, CaseIterable, Sendable {
+    case system, rounded, serif
+}
+
+public enum FloatingLyricsColor: String, Codable, CaseIterable, Sendable {
+    case original, warm, mint, sky
+}
+
 /// Persisted user settings for the Lyrinotch agent.
 public struct AppPreferences: Codable, Sendable, Equatable {
     public var isOverlayVisible: Bool
+    public var showsFloatingLyricsWindow: Bool
+    public var floatingLyricsWindowPosition: FloatingLyricsWindowPosition?
+    public var floatingLyricsWindowSize: FloatingLyricsWindowSize?
+    public var floatingLyricsBackgroundOpacity: Double
+    public static let defaultFloatingLyricsBackgroundOpacity = 0.60
+    public static let defaultFloatingLyricsShadow = 0.9
+    public var floatingLyricsShadow: Double {
+        didSet { floatingLyricsShadow = Self.clampedFloatingLyricsShadow(floatingLyricsShadow) }
+    }
+
+    package static func clampedFloatingLyricsShadow(_ value: Double) -> Double {
+        value.isFinite ? min(1, max(0, value)) : defaultFloatingLyricsShadow
+    }
+
+    public var floatingLyricsLocked: Bool
+    public var floatingLyricsFont: FloatingLyricsFont
+    public var floatingLyricsColor: FloatingLyricsColor
+    public static let floatingLyricsFontSizeRange: ClosedRange<Double> = 17...36
+    public var floatingLyricsFontSize: Double {
+        didSet { floatingLyricsFontSize = Self.clampedFloatingLyricsFontSize(floatingLyricsFontSize) }
+    }
+
+    package static func clampedFloatingLyricsFontSize(_ value: Double) -> Double {
+        guard value.isFinite else { return OverlayAppearance.defaultFontSize }
+        let range = floatingLyricsFontSizeRange
+        return min(range.upperBound, max(range.lowerBound, value))
+    }
+
     public var appearance: OverlayAppearance
+    /// Keyed by a display UUID, independently of the selected placement mode.
+    public var screenThemes: [String: LyricsTheme]
+
+    public func theme(for displayID: String?) -> LyricsTheme {
+        displayID.flatMap { screenThemes[$0] } ?? appearance.theme
+    }
     public var screenPlacement: ScreenPlacement
     /// Extra points to push the panel downward from the top chrome (can be negative).
     public var verticalOffset: Double
@@ -107,6 +186,17 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var lyricsSourcePreference: LyricsSourcePreference
     /// Show optional translation under the primary lyric line.
     public var showTranslation: Bool
+    /// Separate, default-off consent for local and unrecognized lyric sources.
+    public var allowLocalLyricsTranslation: Bool
+
+    public func allowsTranslation(of snapshot: LyricsSnapshot) -> Bool {
+        guard showTranslation else { return false }
+        switch snapshot.source?.lowercased() {
+        case "lrclib", "netease", "lyrics.ovh": return true
+        default: return allowLocalLyricsTranslation
+        }
+    }
+
     /// BCP-47 target for MyMemory translation (e.g. zh-TW, en, ja).
     public var translationTargetLanguage: String
     /// Preferred desktop player when both have a loaded track.
@@ -134,12 +224,36 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         islandExtraWidth: Double = 0,
         lyricsSourcePreference: LyricsSourcePreference = .lrclibOnly,
         showTranslation: Bool = false,
+        allowLocalLyricsTranslation: Bool = false,
         translationTargetLanguage: String = "zh-TW",
         playerSelectionPreference: PlayerSelectionPreference = .automatic,
-        overlayHoverMode: OverlayHoverMode = .dwell
+        overlayHoverMode: OverlayHoverMode = .dwell,
+        showsFloatingLyricsWindow: Bool = false,
+        floatingLyricsWindowPosition: FloatingLyricsWindowPosition? = nil,
+        floatingLyricsWindowSize: FloatingLyricsWindowSize? = nil,
+        floatingLyricsBackgroundOpacity: Double = AppPreferences.defaultFloatingLyricsBackgroundOpacity,
+        floatingLyricsShadow: Double = AppPreferences.defaultFloatingLyricsShadow,
+        floatingLyricsLocked: Bool = false,
+        floatingLyricsFontSize: Double? = nil,
+        floatingLyricsFont: FloatingLyricsFont = .system,
+        floatingLyricsColor: FloatingLyricsColor = .original,
+        screenThemes: [String: LyricsTheme] = [:]
     ) {
         self.isOverlayVisible = isOverlayVisible
+        self.showsFloatingLyricsWindow = showsFloatingLyricsWindow
+        self.floatingLyricsWindowPosition = floatingLyricsWindowPosition
+        self.floatingLyricsWindowSize = floatingLyricsWindowSize
+        self.floatingLyricsBackgroundOpacity = floatingLyricsBackgroundOpacity.isFinite
+            ? min(1, max(0, floatingLyricsBackgroundOpacity))
+            : Self.defaultFloatingLyricsBackgroundOpacity
+        self.floatingLyricsShadow = Self.clampedFloatingLyricsShadow(floatingLyricsShadow)
+        self.floatingLyricsLocked = floatingLyricsLocked
+        // Older versions used the overlay's font size, with a 17 pt minimum.
+        self.floatingLyricsFontSize = Self.clampedFloatingLyricsFontSize(floatingLyricsFontSize ?? appearance.fontSize)
+        self.floatingLyricsFont = floatingLyricsFont
+        self.floatingLyricsColor = floatingLyricsColor
         self.appearance = appearance
+        self.screenThemes = screenThemes
         self.screenPlacement = screenPlacement
         self.verticalOffset = min(40, max(-20, verticalOffset))
         self.launchAtLogin = launchAtLogin
@@ -156,6 +270,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.islandExtraWidth = min(120, max(0, islandExtraWidth))
         self.lyricsSourcePreference = lyricsSourcePreference
         self.showTranslation = showTranslation
+        self.allowLocalLyricsTranslation = showTranslation && allowLocalLyricsTranslation
         self.translationTargetLanguage = translationTargetLanguage
         self.playerSelectionPreference = playerSelectionPreference
         self.overlayHoverMode = overlayHoverMode
@@ -164,12 +279,15 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public static let `default` = AppPreferences()
 
     enum CodingKeys: String, CodingKey {
-        case isOverlayVisible, appearance, screenPlacement, verticalOffset
+        case isOverlayVisible, appearance, screenThemes, screenPlacement, verticalOffset
+        case showsFloatingLyricsWindow, floatingLyricsWindowPosition, floatingLyricsWindowSize
+        case floatingLyricsBackgroundOpacity, floatingLyricsShadow
+        case floatingLyricsLocked, floatingLyricsFontSize, floatingLyricsFont, floatingLyricsColor
         case launchAtLogin, hotKeyEnabled, hotKeyBindings, preferExpanded, expandOnTrackChange
         case preferredLanguage
         case displayTraditionalChinese, lyricOffsetSeconds, autoCalibrateLyricOffset
         case hideInFullscreen, lyricColorFromArtwork, islandExtraWidth
-        case lyricsSourcePreference, showTranslation, translationTargetLanguage
+        case lyricsSourcePreference, showTranslation, allowLocalLyricsTranslation, translationTargetLanguage
         case playerSelectionPreference, overlayHoverMode
     }
 
@@ -198,19 +316,47 @@ public struct AppPreferences: Codable, Sendable, Equatable {
                 forKey: .lyricsSourcePreference
             ) ?? .lrclibOnly,
             showTranslation: try c.decodeIfPresent(Bool.self, forKey: .showTranslation) ?? false,
+            allowLocalLyricsTranslation: (try? c.decode(Bool.self, forKey: .allowLocalLyricsTranslation)) ?? false,
             translationTargetLanguage: try c.decodeIfPresent(String.self, forKey: .translationTargetLanguage) ?? "zh-TW",
             playerSelectionPreference: try c.decodeIfPresent(
                 PlayerSelectionPreference.self,
                 forKey: .playerSelectionPreference
             ) ?? .automatic,
-            overlayHoverMode: try c.decodeIfPresent(OverlayHoverMode.self, forKey: .overlayHoverMode) ?? .dwell
+            overlayHoverMode: try c.decodeIfPresent(OverlayHoverMode.self, forKey: .overlayHoverMode) ?? .dwell,
+            showsFloatingLyricsWindow: try c.decodeIfPresent(Bool.self, forKey: .showsFloatingLyricsWindow) ?? false,
+            floatingLyricsWindowPosition: try c.decodeIfPresent(
+                FloatingLyricsWindowPosition.self, forKey: .floatingLyricsWindowPosition
+            ),
+            floatingLyricsWindowSize: try c.decodeIfPresent(
+                FloatingLyricsWindowSize.self, forKey: .floatingLyricsWindowSize
+            ),
+            floatingLyricsBackgroundOpacity: try c.decodeIfPresent(Double.self, forKey: .floatingLyricsBackgroundOpacity)
+                ?? Self.defaultFloatingLyricsBackgroundOpacity,
+            floatingLyricsShadow: (try? c.decode(Double.self, forKey: .floatingLyricsShadow))
+                ?? Self.defaultFloatingLyricsShadow,
+            floatingLyricsLocked: try c.decodeIfPresent(Bool.self, forKey: .floatingLyricsLocked) ?? false,
+            floatingLyricsFontSize: try c.decodeIfPresent(Double.self, forKey: .floatingLyricsFontSize),
+            floatingLyricsFont: (try? c.decode(FloatingLyricsFont.self, forKey: .floatingLyricsFont)) ?? .system,
+            floatingLyricsColor: (try? c.decode(FloatingLyricsColor.self, forKey: .floatingLyricsColor)) ?? .original,
+            screenThemes: (try? c.decode([String: String].self, forKey: .screenThemes))?
+                .compactMapValues(LyricsTheme.init(rawValue:)) ?? [:]
         )
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(isOverlayVisible, forKey: .isOverlayVisible)
+        try c.encode(showsFloatingLyricsWindow, forKey: .showsFloatingLyricsWindow)
+        try c.encodeIfPresent(floatingLyricsWindowPosition, forKey: .floatingLyricsWindowPosition)
+        try c.encodeIfPresent(floatingLyricsWindowSize, forKey: .floatingLyricsWindowSize)
+        try c.encode(floatingLyricsBackgroundOpacity, forKey: .floatingLyricsBackgroundOpacity)
+        try c.encode(floatingLyricsShadow, forKey: .floatingLyricsShadow)
+        try c.encode(floatingLyricsLocked, forKey: .floatingLyricsLocked)
+        try c.encode(floatingLyricsFontSize, forKey: .floatingLyricsFontSize)
+        try c.encode(floatingLyricsFont, forKey: .floatingLyricsFont)
+        try c.encode(floatingLyricsColor, forKey: .floatingLyricsColor)
         try c.encode(appearance, forKey: .appearance)
+        try c.encode(screenThemes, forKey: .screenThemes)
         try c.encode(screenPlacement, forKey: .screenPlacement)
         try c.encode(verticalOffset, forKey: .verticalOffset)
         try c.encode(launchAtLogin, forKey: .launchAtLogin)
@@ -227,6 +373,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         try c.encode(islandExtraWidth, forKey: .islandExtraWidth)
         try c.encode(lyricsSourcePreference, forKey: .lyricsSourcePreference)
         try c.encode(showTranslation, forKey: .showTranslation)
+        try c.encode(allowLocalLyricsTranslation, forKey: .allowLocalLyricsTranslation)
         try c.encode(translationTargetLanguage, forKey: .translationTargetLanguage)
         try c.encode(playerSelectionPreference, forKey: .playerSelectionPreference)
         try c.encode(overlayHoverMode, forKey: .overlayHoverMode)
@@ -236,7 +383,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
 extension OverlayAppearance: Codable {
     enum CodingKeys: String, CodingKey {
         case opacity, fontSize, showTrackTitle, showAdjacentLines, clickThrough
-        case liquidGlassOnNotch, liquidGlassOnFloating, glassVariant, showTimingControls
+        case liquidGlassOnNotch, liquidGlassOnFloating, glassVariant, showTimingControls, theme, highlightsWords
         /// Legacy single switch (v6–v7).
         case surfaceStyle
     }
@@ -250,14 +397,16 @@ extension OverlayAppearance: Codable {
 
         self.init(
             opacity: try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.88,
-            fontSize: try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? 15,
+            fontSize: try c.decodeIfPresent(Double.self, forKey: .fontSize) ?? Self.defaultFontSize,
             showTrackTitle: try c.decodeIfPresent(Bool.self, forKey: .showTrackTitle) ?? false,
             showAdjacentLines: try c.decodeIfPresent(Bool.self, forKey: .showAdjacentLines) ?? false,
             clickThrough: try c.decodeIfPresent(Bool.self, forKey: .clickThrough) ?? true,
             liquidGlassOnNotch: try c.decodeIfPresent(Bool.self, forKey: .liquidGlassOnNotch) ?? legacyAllOn,
             liquidGlassOnFloating: try c.decodeIfPresent(Bool.self, forKey: .liquidGlassOnFloating) ?? legacyAllOn,
             glassVariant: try c.decodeIfPresent(LiquidGlassVariant.self, forKey: .glassVariant) ?? .tinted,
-            showTimingControls: try c.decodeIfPresent(Bool.self, forKey: .showTimingControls) ?? false
+            showTimingControls: try c.decodeIfPresent(Bool.self, forKey: .showTimingControls) ?? false,
+            theme: (try? c.decode(LyricsTheme.self, forKey: .theme)) ?? .classic,
+            highlightsWords: try c.decodeIfPresent(Bool.self, forKey: .highlightsWords) ?? true
         )
     }
 
@@ -272,5 +421,7 @@ extension OverlayAppearance: Codable {
         try c.encode(liquidGlassOnFloating, forKey: .liquidGlassOnFloating)
         try c.encode(glassVariant, forKey: .glassVariant)
         try c.encode(showTimingControls, forKey: .showTimingControls)
+        try c.encode(theme, forKey: .theme)
+        try c.encode(highlightsWords, forKey: .highlightsWords)
     }
 }

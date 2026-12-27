@@ -85,7 +85,12 @@ public enum LyricTimelineAligner {
             return (lines, 1)
         }
 
-        let out = lines.map { LyricLine(time: max(0, $0.time * scale), text: $0.text) }
+        let out = lines.map { line in
+            let words = line.wordTimings.map {
+                LyricWordTiming(time: $0.time * scale, characterOffset: $0.characterOffset)
+            }
+            return LyricLine(time: max(0, line.time * scale), text: line.text, wordTimings: words)
+        }
         return (out, scale)
     }
 

@@ -16,6 +16,10 @@ public enum LyricsAvailability: String, Codable, Sendable, Equatable {
 }
 
 /// Why the multi-source selector chose the displayed lyrics.
+public enum LyricsRecoveryAction: Hashable, Sendable {
+    case search, retry, importLRC, tapSync
+}
+
 public enum LyricsSelectionReason: String, Codable, Sendable, Equatable {
     case playerEmbedded
     case strongSyncedMatch
@@ -101,6 +105,10 @@ public struct LyricsSnapshot: Codable, Sendable, Equatable {
         detail: "Track metadata incomplete"
     )
 
+    public var hasWordTiming: Bool {
+        availability == .synced && lines.contains(where: \.hasWordTiming)
+    }
+
     /// Stable identity for the timing data actually shown to the user.
     ///
     /// Per-track offsets must be tied to this value, not only to the player track ID:
@@ -133,6 +141,16 @@ public struct LyricsSnapshot: Codable, Sendable, Equatable {
                 encodedLines.append(
                     "\(lineMilliseconds)|\(line.text.trimmingCharacters(in: .whitespacesAndNewlines))"
                 )
+                // Preserve existing line-only fingerprints and distinguish
+                // Enhanced LRC edits even when the line starts are unchanged.
+                if line.hasWordTiming {
+                    var markers = "words"
+                    for word in line.wordTimings {
+                        guard let start = milliseconds(word.time) else { return nil }
+                        markers += "|\(word.characterOffset):\(start)"
+                    }
+                    encodedLines.append(markers)
+                }
             }
             components.append(contentsOf: encodedLines)
         case .plain where !plainLines.isEmpty:

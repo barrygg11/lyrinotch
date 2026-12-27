@@ -8,6 +8,9 @@ public struct PreferencesStore {
     private let defaults: UserDefaults
     private let key: String
 
+    /// Keep history in the same domain, separate from the preferences payload.
+    public var lyricsHistory: LyricsHistoryStore { LyricsHistoryStore(defaults: defaults) }
+
     public init(defaults: UserDefaults = .standard, key: String = PreferencesStore.defaultSuiteKey) {
         self.defaults = defaults
         self.key = key

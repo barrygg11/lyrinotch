@@ -44,7 +44,7 @@ enum AppInfo {
 
     // MARK: - Bug report destinations
     //
-    // Priority: explicit `bugReportURL` → `repositoryURL` + /issues/new → mailto → copy diagnostics.
+    // Prefer the configured web form or repository, then fall back to mail.
 
     /// Explicit Issues / form URL. Empty = derive from `repositoryURL` when set.
     private static let bugReportURLOverride = ""
@@ -71,26 +71,18 @@ enum AppInfo {
         !enabledSupportChannels.isEmpty
     }
 
-    /// Always offer the button; destination may be URL, mail, or copy-only.
-    static var hasBugReportAction: Bool { true }
-
-    static var hasConfiguredBugReportDestination: Bool {
-        !bugReportURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !supportEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
     /// `CFBundleShortVersionString`, with a source-version fallback for `swift run`.
     static var shortVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? "1.1.1"
+            ?? "1.2.0"
     }
 
     /// `CFBundleVersion` build number (always a string for display).
     static var buildNumber: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "4"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "6"
     }
 
-    /// e.g. `1.1.1 (4)` — marketing + build, standard for support tickets.
+    /// e.g. `1.2.0 (6)` — marketing + build, standard for support tickets.
     static var versionWithBuild: String {
         "\(shortVersion) (\(buildNumber))"
     }
@@ -129,7 +121,7 @@ enum AppInfo {
         Bundle.main.bundleIdentifier ?? "app.lyrinotch.Lyrinotch"
     }
 
-    /// Multi-line blurb for “Copy version info” / bug reports.
+    /// Diagnostics are exported only by the explicit copy action in About.
     static var diagnosticsText: String {
         """
         Lyrinotch \(versionWithBuild)
@@ -145,12 +137,8 @@ enum AppInfo {
         """
     }
 
-    /// Pre-filled issue / mail template.
-    ///
-    /// - **Fill-in headings** (what / steps / expected): follow the user’s UI language
-    ///   so they know what to write.
-    /// - **Subject + diagnostics block**: always English for maintainer triage and
-    ///   consistent GitHub Issues / mail search.
+    /// Opening a link already shares its query string with the destination.
+    /// Keep both templates limited to empty, localized prompts.
     static var bugReportTemplateBody: String {
         """
         ## \(L10n.t("bug.what_happened"))
@@ -160,18 +148,10 @@ enum AppInfo {
 
 
         ## \(L10n.t("bug.expected"))
-
-
-        ---
-        ### Diagnostics (please keep)
-        \(diagnosticsText)
         """
     }
 
-    /// Always English (not localized) for sorting and search.
-    static var bugReportSubject: String {
-        "Lyrinotch \(versionWithBuild) — bug report"
-    }
+    static let bugReportSubject = "Lyrinotch — bug report"
 
     @discardableResult
     static func copyDiagnosticsToPasteboard() -> Bool {
@@ -186,26 +166,14 @@ enum AppInfo {
         case openedWeb
         /// Opened default mail client.
         case openedMail
-        /// No destination configured — diagnostics copied for manual send.
-        case copiedOnly
+        case openFailed
     }
 
-    /// Always copies diagnostics, then opens Issues / mail when configured.
     @discardableResult
-    static func openBugReport() -> BugReportOutcome {
-        _ = copyDiagnosticsToPasteboard()
-
-        if let web = bugReportWebURL() {
-            NSWorkspace.shared.open(web)
-            return .openedWeb
-        }
-
-        if let mail = bugReportMailtoURL() {
-            NSWorkspace.shared.open(mail)
-            return .openedMail
-        }
-
-        return .copiedOnly
+    static func openBugReport(openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }) -> BugReportOutcome {
+        if let web = bugReportWebURL(), openURL(web) { return .openedWeb }
+        if let mail = bugReportMailtoURL(), openURL(mail) { return .openedMail }
+        return .openFailed
     }
 
     /// Prefer explicit URL; enhance GitHub `issues/new` with title + body when possible.
@@ -215,7 +183,8 @@ enum AppInfo {
 
         let path = components.path.lowercased()
         let isGitHubNewIssue =
-            (components.host?.contains("github.com") == true)
+            components.scheme?.lowercased() == "https"
+            && components.host?.lowercased() == "github.com"
             && path.contains("/issues/new")
 
         if isGitHubNewIssue {

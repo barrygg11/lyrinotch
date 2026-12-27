@@ -42,14 +42,14 @@ public struct LRCLIBClient: LyricsFetching {
     /// Prefer this much higher score before replacing an existing candidate.
     private static let replaceMargin = 15
 
-    private let session: URLSession
+    let session: URLSession
     private let baseURL: URL
     private let userAgent: String
     private let maxAutomaticRequests: Int
     private let maximumResponseBytes: Int
 
     public init(
-        session: URLSession = .shared,
+        session: URLSession = MediaNetworking.session,
         baseURL: URL = URL(string: "https://lrclib.net/api")!,
         userAgent: String = LRCLIBClient.defaultUserAgent,
         maxAutomaticRequests: Int = 8,

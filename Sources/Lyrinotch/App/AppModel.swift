@@ -2,39 +2,24 @@ import AppKit
 import Foundation
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 import LyrinotchCore
+
+/// The player and the edit revision at the moment a file picker opens.
+struct LocalLRCSelection: Equatable {
+    let identity: TrackIdentity
+    let revision: Int
+}
 
 /// Coordinates Spotify / Apple Music polling, lyrics, island, prefs, and hotkeys.
 @MainActor
 @Observable
 final class AppModel {
-    private enum IslandSyncState {
-        case none
-        case listening
-        case waiting
-        case synced
-        case useManual
-    }
-
-    private enum AutoCalibrationStartResult {
-        case started
-        case noAction
-        case blocked(AutoCalibrationBlockReason)
-    }
-
-    private enum AutoCalibrationBlockReason {
-        case paused
-        case noTimedLyrics
-        case tooFewTimedLines(Int)
-        case manuallyTimedTimeline
-        case headphones
-        case calibratorBusy
-        case playbackUnavailable
-    }
-
     var nowPlaying = NowPlayingSnapshot.playerNotRunning
     var lyrics = LyricsSnapshot.skipped {
-        didSet { lyricsDisplayCache.invalidate() }
+        didSet {
+            displays.timelineChanged()
+        }
     }
     var preferences = AppPreferences.default
     var lastError: String?
@@ -45,10 +30,10 @@ final class AppModel {
     /// True while a lyrics network/Music fetch is in flight.
     var isFetchingLyrics = false
     /// Optional translation of the current primary lyric line.
-    var currentTranslation: String?
+    var currentTranslation: String? { displays.translation.current }
     let lyricsSearch = LyricsSearchState()
     /// Live status for automatic lyric-offset calibration.
-    var offsetCalibrationStatusText: String?
+    var offsetCalibrationStatusText: String? { calibration.statusText }
     /// Status for local LRC import and manual timeline operations.
     var lyricsTimelineOperationStatusText: String?
     var isImportingLocalLRC = false
@@ -59,19 +44,39 @@ final class AppModel {
     /// Orders local/import/search timeline mutations that may cross an actor hop.
     private var manualTimelineRequestID = 0
     private var localLRCImportTask: Task<Void, Never>?
-    private let manualTimelineMutationQueue = ManualTimelineMutationQueue()
-    private var islandSyncState: IslandSyncState = .none
-    /// Cached auto offset for the current track (seconds), if any.
-    var currentTrackAutoOffsetSeconds: Double?
-    private var currentTrackOffsetConfidence: Double?
-    private var currentTrackOffsetSource: String?
-    private var currentTrackOffsetAudioRoute: String?
+    private var manualTimelineMutationQueue: ManualTimelineMutationQueue { lyricsCoordinator.mutations }
+    private var postMutationRefresh: Task<Void, Never>?
+    /// A reload may be waiting for local writes or for a valid player poll.
+    /// Only the latter can be consumed by a normal same-track poll.
+    private enum LyricsReload { case idle, afterMutation, ready }
+    private var lyricsReload: LyricsReload = .idle
+    var currentTrackAutoOffsetSeconds: Double? { calibration.currentOffset?.offsetSeconds }
     /// Live total applied to the lyric playhead (for Settings diagnostics).
     var effectiveLyricOffsetSeconds: Double { effectiveLyricOffset }
 
     var globalLyricOffsetSeconds: Double { preferences.lyricOffsetSeconds }
 
     var trackLyricOffsetSeconds: Double { currentTrackAutoOffsetSeconds ?? 0 }
+
+    private var localLRCOpenPanel: NSOpenPanel?
+    private var overlayLRCImportError: String?
+    @ObservationIgnored var openLyricsTool: ((LyricsRecoveryAction) -> Void)?
+    var selectedSettingsTab: SettingsTab = .general
+    var appearanceTarget: AppearanceTarget = .notch
+
+    func openAppearanceSettings(for target: AppearanceTarget) {
+        appearanceTarget = target
+        selectedSettingsTab = .appearance
+    }
+
+    var lyricsRecoveryGuidance: LyricsRecoveryGuidance {
+        LyricsRecoveryGuidance(
+            playerAvailability: nowPlaying.availability,
+            isLoading: isFetchingLyrics,
+            lyricsAvailability: lyrics.availability,
+            canStartTapSync: lyrics.availability == .plain && canStartTapSync
+        )
+    }
 
     var canStartTapSync: Bool {
         guard nowPlaying.availability == .ready else { return false }
@@ -87,6 +92,12 @@ final class AppModel {
 
     var tapSyncPlaybackPosition: TimeInterval {
         playbackClock.position()
+    }
+
+    /// A candidate has its own timeline. Never apply the selected lyrics' calibration to it.
+    var lyricsSearchPreviewClock: PlaybackClock? {
+        guard nowPlaying.availability == .ready, lyricsSearch.canApply(to: trackKey(nowPlaying)) else { return nil }
+        return playbackClock
     }
 
     var tapSyncIsPlaying: Bool {
@@ -133,71 +144,41 @@ final class AppModel {
     /// provider's plain-text estimate cannot be corrected reliably by the mic.
     var shouldOfferSyncedLyricsSearch: Bool {
         guard nowPlaying.availability == .ready, !isFetchingLyrics else { return false }
-        return lyrics.availability != .synced || usableTimedLyricTimes.count < 3
+        return lyrics.availability != .synced || CalibrationCoordinator.usableTimes(in: lyrics).count < 3
     }
 
-    private let nowPlayingService = NowPlayingService()
-    private let lyricsService: LyricsService
-    private let playbackService = PlaybackService()
+    private let lyricsCoordinator: LyricsCoordinator
+    private let playbackCoordinator: PlaybackCoordinator
     private let artworkService = ArtworkService()
+    private let legacyResponseCache: URLCache?
     private let localLRCImporter = LocalLRCImporter()
-    private let overlay = NotchOverlayController()
+    private let displays: OverlayCoordinator
+    private var overlay: NotchOverlayController { displays.overlay }
     private let store: PreferencesStore
-    private let offsetCalibrator = LyricOffsetCalibrator()
-    private let trackOffsetStore: TrackLyricOffsetStore
-    private let tapSyncStore: TapSyncProjectStore
-    private let lyricsSnapshotOverride: ((Track) async -> LyricsSnapshot)?
-    private let nowPlayingSnapshotOverride: (() async -> NowPlayingSnapshot)?
+    private let calibration: CalibrationCoordinator
+    private var tapSyncStore: TapSyncProjectStore { lyricsCoordinator.tapSyncStore }
     private let artworkImageOverride: (@MainActor (Track, MusicPlayerSource?) async -> NSImage?)?
     private let localLRCImportOverride: ((URL) async throws -> LocalLRCImportResult)?
-    private let micCalibrationLikelyUsefulOverride: (() -> Bool)?
-    private let audioOutputRouteOverride: (() -> AudioOutputProbe.Route)?
     private let rendersOverlay: Bool
 
-    private var pollTask: Task<Void, Never>?
-    private let displayScheduler = OverlayUpdateScheduler()
-    /// Non-blocking lyrics fetch so playback clock keeps advancing.
-    private var lyricsFetchTask: Task<Void, Never>?
-    /// User requested recalibration while synced lyrics were still being fetched.
-    private var forcedCalibrationAfterLyricsFetchKey: String?
     private var tickRequestID = 0
     private var consecutiveNowPlayingErrors = 0
     var lastTrackKey: String?
-    /// Tracks that already got a successful auto calibration this session.
-    private var calibrationSucceededKeys = Set<String>()
-    /// Offset-store key for the in-flight calibration pass.
-    private var calibratingOffsetKey: String?
-    /// Timeline and route captured when a microphone pass starts. A result is
-    /// discarded if either changes before analysis completes.
-    private var calibratingLyricsFingerprint: String?
-    private var calibratingAudioRoute: String?
-    /// Bounded multi-window evidence for the currently calibrating track.
-    private var calibrationEvidenceKey: String?
-    private var calibrationEvidenceLyricsFingerprint: String?
-    private var calibrationEvidenceAudioRoute: String?
-    private var calibrationAttemptCount = 0
-    private var pendingCalibrationSample: LyricCalibrationSample?
-    private var calibrationRetryAllowedWhenPreferenceOff = false
-    private var calibrationRetryTask: Task<Void, Never>?
     private var artworkImage: NSImage? {
         didSet { artworkAccent = ArtworkColorSampler.lyricAccent(from: artworkImage) }
     }
     private var artworkAccent: Color?
+    private var artworkFetchTask: Task<Void, Never>?
+    private var artworkRequestID = 0
     private var artworkTrackKey: String?
     private var artworkRetryAfter: Date?
     /// Transient expand after track change or hotkey pulse.
     private var transientExpandUntil: Date?
     private var transientExpandTask: Task<Void, Never>?
-    private var translationTask: Task<Void, Never>?
-    private var lastTranslatedSource: String?
     /// Pointer is over the notch island / floating pill (auto expand while true).
     private var isHoveringIsland = false
-    /// After user taps ✕ (or hotkey collapse), ignore hover-open until the pointer leaves.
-    private var suppressHoverExpand = false
-    private let pollIntervalNs: UInt64
     /// Local playhead that interpolates while Spotify/Music polls are sparse / blocked.
     private var playbackClock = PlaybackClock()
-    private var lyricsDisplayCache = LyricsDisplayCache()
 
     var isOverlayVisible: Bool { preferences.isOverlayVisible }
     var appearance: OverlayAppearance { preferences.appearance }
@@ -226,49 +207,50 @@ final class AppModel {
         preferences.preferredLanguage
     }
 
-    /// Keep a loaded track visible while paused so the overlay's transport
-    /// control can resume playback. Idle or missing tracks remain hidden.
-    private var shouldPresentOverlay: Bool {
-        guard preferences.isOverlayVisible else { return false }
-        if preferences.hideInFullscreen,
-           let screen = ScreenSelector.screen(for: preferences.screenPlacement),
-           screen.lyrinotchLooksFullscreenOccupied
-        {
-            return false
-        }
-        switch nowPlaying.availability {
-        case .ready:
-            return true
-        case .playerNotRunning, .noTrack, .error:
-            return false
-        }
-    }
-
     init(
         pollIntervalMs: Int = 800,
+        playbackEnvironment: PlaybackCoordinator.Environment? = nil,
+        playbackService: PlaybackService = PlaybackService(),
         store: PreferencesStore = PreferencesStore(),
         lyricsService: LyricsService = LyricsService(),
         trackOffsetStore: TrackLyricOffsetStore = TrackLyricOffsetStore(),
         tapSyncStore: TapSyncProjectStore = TapSyncProjectStore(),
+        legacyResponseCache: URLCache? = nil,
         lyricsSnapshotOverride: ((Track) async -> LyricsSnapshot)? = nil,
         nowPlayingSnapshotOverride: (() async -> NowPlayingSnapshot)? = nil,
         artworkImageOverride: (@MainActor (Track, MusicPlayerSource?) async -> NSImage?)? = nil,
+        translate: @escaping @MainActor (String, String) async -> String? = {
+            await TranslationService.shared.translate($0, to: $1)
+        },
         localLRCImportOverride: ((URL) async throws -> LocalLRCImportResult)? = nil,
+        offsetCalibrator: (any LyricOffsetCalibrating)? = nil,
         micCalibrationLikelyUsefulOverride: (() -> Bool)? = nil,
-        audioOutputRouteOverride: (() -> AudioOutputProbe.Route)? = nil,
+        calibrationEnvironment: @escaping () -> (route: AudioOutputProbe.Route, identity: String?) =
+            AudioOutputProbe.defaultMicrophoneEnvironment,
+        waitForCalibrationRetry: @escaping @MainActor (TimeInterval) async throws -> Void = {
+            try await Task.sleep(for: .seconds($0))
+        },
         rendersOverlay: Bool = true
     ) {
-        self.pollIntervalNs = UInt64(max(200, pollIntervalMs)) * 1_000_000
+        self.playbackCoordinator = PlaybackCoordinator(
+            pollIntervalMs: pollIntervalMs, environment: playbackEnvironment,
+            transport: playbackService, snapshotOverride: nowPlayingSnapshotOverride
+        )
         self.store = store
-        self.lyricsService = lyricsService
-        self.trackOffsetStore = trackOffsetStore
-        self.tapSyncStore = tapSyncStore
-        self.lyricsSnapshotOverride = lyricsSnapshotOverride
-        self.nowPlayingSnapshotOverride = nowPlayingSnapshotOverride
+        self.lyricsCoordinator = LyricsCoordinator(
+            service: lyricsService, tapSyncStore: tapSyncStore, lyricsSnapshotOverride: lyricsSnapshotOverride
+        )
+        self.legacyResponseCache = legacyResponseCache
         self.artworkImageOverride = artworkImageOverride
+        self.displays = OverlayCoordinator(translate: translate)
         self.localLRCImportOverride = localLRCImportOverride
-        self.micCalibrationLikelyUsefulOverride = micCalibrationLikelyUsefulOverride
-        self.audioOutputRouteOverride = audioOutputRouteOverride
+        self.calibration = CalibrationCoordinator(
+            calibrator: offsetCalibrator ?? LyricOffsetCalibrator(),
+            store: trackOffsetStore,
+            micLikelyUseful: micCalibrationLikelyUsefulOverride,
+            environment: calibrationEnvironment,
+            waitForRetry: waitForCalibrationRetry
+        )
         self.rendersOverlay = rendersOverlay
         var loadedPreferences = store.load()
         let normalizedSource = loadedPreferences.lyricsSourcePreference.normalizedForSettings
@@ -278,14 +260,25 @@ final class AppModel {
         }
         self.preferences = loadedPreferences
         L10n.apply(preferences.preferredLanguage)
-        wireOffsetCalibrator()
+        calibration.playback = { [weak self] in
+            guard let self, self.nowPlaying.availability == .ready,
+                  !self.manualTimelineMutationQueue.isTerminating else { return nil }
+            return .init(
+                track: self.nowPlaying.track,
+                lyrics: self.lyrics,
+                clock: self.playbackClock,
+                automatic: self.preferences.autoCalibrateLyricOffset,
+                globalOffset: self.preferences.lyricOffsetSeconds
+            )
+        }
+        calibration.onChange = { [weak self] in self?.pushOverlay() }
         Task {
             await lyricsService.setPreference(preferences.lyricsSourcePreference)
         }
         if rendersOverlay {
+            displays.onRefresh = { [weak self] in self?.pushOverlay() }
+            displays.canTranslate = { [weak self] in self?.canTranslateCurrentLyrics == true }
             wireOverlayCallbacks()
-        }
-        if rendersOverlay {
             applyOverlayPreferences()
         }
         refreshLaunchAtLoginStatus()
@@ -298,6 +291,7 @@ final class AppModel {
         L10n.apply(language)
         persist()
         refreshLocalizedStatusTexts()
+        if preferences.showsFloatingLyricsWindow { pushOverlay() }
     }
 
     /// Re-localize status lines after language change (hotkey monitor stays as-is).
@@ -324,51 +318,54 @@ final class AppModel {
     }
 
     func start() {
-        guard pollTask == nil else { return }
+        guard !playbackCoordinator.isRunning, !manualTimelineMutationQueue.isTerminating else { return }
         NSApp.setActivationPolicy(.accessory)
         configureHotKey()
         if preferences.launchAtLogin, !LaunchAtLogin.isEnabled {
             _ = LaunchAtLogin.setEnabled(true)
             refreshLaunchAtLoginStatus()
         }
-        pollTask = Task { [weak self] in
-            while let self, !Task.isCancelled {
-                await self.tick()
-                try? await Task.sleep(nanoseconds: self.currentPollIntervalNs)
-            }
+        playbackCoordinator.start { [weak self] in
+            guard let self else { return .playerNotRunning }
+            await self.tick()
+            return self.nowPlaying
         }
         pushOverlay()
     }
 
-    /// Active playback remains responsive; paused and idle states back off to
-    /// avoid continuously spawning AppleScript processes while nothing changes.
-    private var currentPollIntervalNs: UInt64 {
-        switch nowPlaying.availability {
-        case .ready where nowPlaying.track.isPlaying:
-            return pollIntervalNs
-        case .ready:
-            return max(pollIntervalNs, 1_500_000_000)
-        case .playerNotRunning, .noTrack, .error:
-            return max(pollIntervalNs, 2_500_000_000)
+    func stop() {
+        stopActivity()
+        tapSyncStore.flush()
+    }
+
+    /// Only accepted local writes and removals belong in the quit barrier.
+    func prepareForTermination() -> Task<Void, Never>? {
+        let pending = manualTimelineMutationQueue.beginTermination()
+        stopActivity()
+        return Task.detached(priority: .userInitiated) { [tapSyncStore] in
+            await pending?.value
+            tapSyncStore.flush()
         }
     }
 
-    func stop() {
-        pollTask?.cancel()
-        pollTask = nil
-        displayScheduler.cancel()
-        lyricsFetchTask?.cancel()
-        lyricsFetchTask = nil
+    private func stopActivity() {
+        tickRequestID &+= 1
+        lyricsReload = .idle
+        postMutationRefresh?.cancel()
+        postMutationRefresh = nil
+        cancelArtworkFetch()
+        playbackCoordinator.stop()
+        lyricsCoordinator.cancelFetch()
+        if isFetchingLyrics {
+            isFetchingLyrics = false
+            lastTrackKey = nil
+        }
         cancelLocalLRCImport()
         lyricsSearch.stop()
-        translationTask?.cancel()
-        translationTask = nil
-        stopOffsetCalibrationIfActive()
-        calibrationRetryTask?.cancel()
-        calibrationRetryTask = nil
+        calibration.stop()
         transientExpandTask?.cancel()
         GlobalHotKeyMonitor.shared.stop()
-        overlay.shutdown()
+        displays.shutdown()
     }
 
     /// Global preference + a confirmed per-track correction.
@@ -377,352 +374,11 @@ final class AppModel {
             + (currentTrackAutoOffsetSeconds ?? 0)
     }
 
-    /// Non-empty, finite LRC timestamps that can participate in calibration.
-    private var usableTimedLyricTimes: [TimeInterval] {
-        let times: [TimeInterval] = lyrics.lines.compactMap { line -> TimeInterval? in
-            guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  line.time.isFinite,
-                  line.time >= 0
-            else { return nil }
-            return line.time
-        }
-        return LyricOffsetAligner.distinctSingingPointTimes(from: times)
-    }
-
-    /// Compact label for the expanded island (short; full text stays in Settings).
-    private var islandSyncChipText: String? {
-        switch islandSyncState {
-        case .none:
-            return nil
-        case .listening:
-            return L10n.t("island.sync_listening")
-        case .waiting:
-            return L10n.t("island.sync_waiting")
-        case .synced:
-            return L10n.t("island.sync_ok")
-        case .useManual:
-            return L10n.t("island.sync_use_manual")
-        }
-    }
-
-    private var islandSyncSummaryText: String? {
+    var islandSyncSummaryText: String? {
         if lyrics.availability == .plain, !lyrics.plainLines.isEmpty {
             return L10n.t("lyrics.timing_estimated")
         }
-        guard islandSyncState == .synced else { return islandSyncChipText }
-        switch currentTrackOffsetSource {
-        case "auto":
-            guard let confidence = currentTrackOffsetConfidence else {
-                return islandSyncChipText
-            }
-            return L10n.t(
-                "island.sync_confidence",
-                Int((confidence * 100).rounded())
-            )
-        case "manual", "tap":
-            return L10n.t("island.sync_manual")
-        default:
-            return islandSyncChipText
-        }
-    }
-
-    private func applyCurrentTrackOffset(_ entry: TrackLyricOffsetEntry?) {
-        currentTrackAutoOffsetSeconds = entry?.offsetSeconds
-        currentTrackOffsetConfidence = entry?.confidence
-        currentTrackOffsetSource = entry?.source
-        currentTrackOffsetAudioRoute = entry?.audioRoute
-    }
-
-    private var currentAudioCalibrationEnvironment: String {
-        if let audioOutputRouteOverride {
-            // Keep the legacy route-only override deterministic for unit tests.
-            return audioOutputRouteOverride().rawValue
-        }
-        return AudioOutputProbe.defaultCalibrationEnvironmentIdentity()
-    }
-
-    @discardableResult
-    private func reloadTrackAutoOffset(for track: Track) -> Bool {
-        let key = TrackLyricOffsetStore.trackKey(for: track)
-        guard let fingerprint = lyrics.timelineFingerprint(duration: track.duration) else {
-            applyCurrentTrackOffset(nil)
-            islandSyncState = .none
-            return false
-        }
-        guard let stored = trackOffsetStore.offset(forTrackKey: key) else {
-            applyCurrentTrackOffset(nil)
-            islandSyncState = .none
-            return false
-        }
-        guard LyricCalibrationPolicy.acceptsStoredOffset(
-            stored,
-            lyricsFingerprint: fingerprint,
-            audioRoute: currentAudioCalibrationEnvironment
-        ) else {
-            // Retire legacy, stale, wrong-provider, and wrong-route values rather
-            // than letting an unrelated timeline correction move these lyrics.
-            trackOffsetStore.remove(forTrackKey: key)
-            calibrationSucceededKeys.remove(key)
-            applyCurrentTrackOffset(nil)
-            islandSyncState = .none
-            return false
-        }
-        applyCurrentTrackOffset(stored)
-        if stored.source == "auto" {
-            calibrationSucceededKeys.insert(key)
-        }
-        islandSyncState = .synced
-        return true
-    }
-
-    /// An automatic value includes the acoustic latency of the route used while
-    /// recording it. Drop it promptly when the route changes mid-track.
-    private func invalidateAutomaticOffsetIfAudioRouteChanged(for track: Track) {
-        guard currentTrackOffsetSource == "auto",
-              let measuredRoute = currentTrackOffsetAudioRoute,
-              measuredRoute != currentAudioCalibrationEnvironment
-        else { return }
-
-        let key = TrackLyricOffsetStore.trackKey(for: track)
-        stopOffsetCalibrationIfActive()
-        calibrationRetryTask?.cancel()
-        clearCalibrationCaptureContext()
-        resetCalibrationEvidence()
-        calibrationSucceededKeys.remove(key)
-        trackOffsetStore.remove(forTrackKey: key)
-        applyCurrentTrackOffset(nil)
-        islandSyncState = .none
-    }
-
-    private func stopOffsetCalibrationIfActive() {
-        switch offsetCalibrator.state {
-        case .requestingPermission, .waitingForLyrics, .listening:
-            offsetCalibrator.stop()
-        case .idle, .succeeded, .failed, .skipped:
-            break
-        }
-    }
-
-    private func wireOffsetCalibrator() {
-        offsetCalibrator.onStateChange = { [weak self] state in
-            guard let self else { return }
-            switch state {
-            case .idle:
-                break
-            case .requestingPermission:
-                self.islandSyncState = .waiting
-                self.offsetCalibrationStatusText = L10n.t("offset_cal.requesting")
-            case .waitingForLyrics:
-                self.islandSyncState = .waiting
-                self.offsetCalibrationStatusText = L10n.t("offset_cal.waiting_lyrics")
-            case .listening(let progress):
-                self.islandSyncState = .listening
-                self.offsetCalibrationStatusText = L10n.t(
-                    "offset_cal.listening",
-                    Int((progress * 100).rounded())
-                )
-            case .succeeded(let offset, let confidence):
-                let completedKey = self.calibratingOffsetKey
-                let completedFingerprint = self.calibratingLyricsFingerprint
-                let completedRoute = self.calibratingAudioRoute
-                self.clearCalibrationCaptureContext()
-                if let completedKey, let completedFingerprint, let completedRoute {
-                    self.handleCalibrationSample(
-                        LyricCalibrationSample(totalOffset: offset, confidence: confidence),
-                        for: completedKey,
-                        lyricsFingerprint: completedFingerprint,
-                        audioRoute: completedRoute
-                    )
-                }
-            case .failed(let message):
-                AppDiagnostics.shared.recordCalibration(outcome: "failed")
-                self.islandSyncState = .useManual
-                let failedKey = self.calibratingOffsetKey
-                self.clearCalibrationCaptureContext()
-                self.offsetCalibrationStatusText = message
-                if let failedKey {
-                    self.scheduleCalibrationRetry(offsetKey: failedKey, afterSeconds: 20)
-                }
-            case .skipped(let message):
-                AppDiagnostics.shared.recordCalibration(outcome: "skipped")
-                self.islandSyncState = .useManual
-                let skippedKey = self.calibratingOffsetKey
-                self.clearCalibrationCaptureContext()
-                self.offsetCalibrationStatusText = message
-                // Quiet / low confidence / intro — try again later on the same track.
-                if let skippedKey {
-                    self.scheduleCalibrationRetry(offsetKey: skippedKey, afterSeconds: 18)
-                }
-            }
-        }
-    }
-
-    private func handleCalibrationSample(
-        _ sample: LyricCalibrationSample,
-        for offsetKey: String,
-        lyricsFingerprint: String,
-        audioRoute: String
-    ) {
-        guard calibrationEvidenceKey == offsetKey,
-              calibrationEvidenceLyricsFingerprint == lyricsFingerprint,
-              calibrationEvidenceAudioRoute == audioRoute,
-              nowPlaying.availability == .ready,
-              TrackLyricOffsetStore.trackKey(for: nowPlaying.track) == offsetKey,
-              lyrics.timelineFingerprint(duration: nowPlaying.track.duration) == lyricsFingerprint,
-              currentAudioCalibrationEnvironment == audioRoute
-        else {
-            let retryWhenDisabled = calibrationRetryAllowedWhenPreferenceOff
-            let currentContext: (fingerprint: String, route: String)? = {
-                guard nowPlaying.availability == .ready,
-                      TrackLyricOffsetStore.trackKey(for: nowPlaying.track) == offsetKey,
-                      lyrics.availability == .synced,
-                      nowPlaying.track.isPlaying || playbackClock.isPlaying,
-                      let fingerprint = lyrics.timelineFingerprint(
-                          duration: nowPlaying.track.duration
-                      )
-                else { return nil }
-                return (fingerprint, currentAudioCalibrationEnvironment)
-            }()
-            resetCalibrationEvidence()
-            if let currentContext,
-               preferences.autoCalibrateLyricOffset || retryWhenDisabled
-            {
-                resetCalibrationEvidence(
-                    for: offsetKey,
-                    lyricsFingerprint: currentContext.fingerprint,
-                    audioRoute: currentContext.route,
-                    allowsRetryWhenDisabled: retryWhenDisabled
-                )
-                islandSyncState = .waiting
-                offsetCalibrationStatusText = nil
-                pushOverlay()
-                scheduleCalibrationRetry(offsetKey: offsetKey, afterSeconds: 1)
-            } else {
-                islandSyncState = .useManual
-                offsetCalibrationStatusText = L10n.t("offset_cal.use_manual")
-                pushOverlay()
-            }
-            return
-        }
-        let decision = LyricCalibrationPolicy.evaluate(
-            previous: pendingCalibrationSample,
-            new: sample
-        )
-
-        switch decision {
-        case .apply(let accepted):
-            AppDiagnostics.shared.recordCalibration(
-                outcome: "applied",
-                confidence: accepted.confidence
-            )
-            let residual = LyricCalibrationPolicy.trackResidual(
-                measuredTotalOffset: accepted.totalOffset,
-                globalOffset: preferences.lyricOffsetSeconds
-            )
-            pendingCalibrationSample = nil
-            calibrationSucceededKeys.insert(offsetKey)
-            let entry = TrackLyricOffsetEntry(
-                offsetSeconds: residual,
-                confidence: accepted.confidence,
-                source: "auto",
-                lyricsFingerprint: lyricsFingerprint,
-                audioRoute: audioRoute
-            )
-            trackOffsetStore.set(entry, forTrackKey: offsetKey)
-            if nowPlaying.availability == .ready,
-               TrackLyricOffsetStore.trackKey(for: nowPlaying.track) == offsetKey
-            {
-                applyCurrentTrackOffset(entry)
-                islandSyncState = .synced
-                pushOverlay()
-            }
-            offsetCalibrationStatusText = L10n.t(
-                "offset_cal.success",
-                String(format: "%+.1f", residual),
-                Int((accepted.confidence * 100).rounded())
-            )
-
-        case .waitForConfirmation(let pending):
-            AppDiagnostics.shared.recordCalibration(
-                outcome: "confirming",
-                confidence: pending.confidence
-            )
-            pendingCalibrationSample = pending
-            islandSyncState = .waiting
-            offsetCalibrationStatusText = L10n.t(
-                "offset_cal.confirming",
-                String(format: "%+.1f", pending.totalOffset),
-                Int((pending.confidence * 100).rounded())
-            )
-            scheduleCalibrationRetry(offsetKey: offsetKey, afterSeconds: 8)
-
-        case .reject:
-            AppDiagnostics.shared.recordCalibration(
-                outcome: "rejected",
-                confidence: sample.confidence
-            )
-            islandSyncState = .useManual
-            offsetCalibrationStatusText = L10n.t(
-                "offset_cal.weak_ignored",
-                Int((sample.confidence * 100).rounded())
-            )
-            scheduleCalibrationRetry(offsetKey: offsetKey, afterSeconds: 18)
-        }
-    }
-
-    private func clearCalibrationCaptureContext() {
-        calibratingOffsetKey = nil
-        calibratingLyricsFingerprint = nil
-        calibratingAudioRoute = nil
-    }
-
-    private func scheduleCalibrationRetry(offsetKey: String, afterSeconds: Double) {
-        calibrationRetryTask?.cancel()
-        let hasAttemptsRemaining = LyricCalibrationPolicy.allowsAnotherAttempt(
-            afterStartedAttempts: calibrationAttemptCount
-        )
-        guard calibrationEvidenceKey == offsetKey, hasAttemptsRemaining else {
-            finishCalibrationAttempts(for: offsetKey)
-            return
-        }
-        calibrationRetryTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(afterSeconds * 1_000_000_000))
-            guard let self, !Task.isCancelled else { return }
-            let retryIsEnabled = self.preferences.autoCalibrateLyricOffset
-                || self.calibrationRetryAllowedWhenPreferenceOff
-            guard retryIsEnabled else { return }
-            guard self.nowPlaying.availability == .ready else { return }
-            let key = TrackLyricOffsetStore.trackKey(for: self.nowPlaying.track)
-            guard key == offsetKey else { return }
-            guard !self.calibrationSucceededKeys.contains(key) else { return }
-            guard LyricCalibrationPolicy.allowsAnotherAttempt(
-                afterStartedAttempts: self.calibrationAttemptCount
-            ) else {
-                self.finishCalibrationAttempts(for: offsetKey)
-                return
-            }
-            let result = self.maybeStartAutoCalibration(
-                for: self.nowPlaying.track,
-                trackKey: self.trackKey(self.nowPlaying),
-                force: true
-            )
-            self.presentCalibrationStartResult(
-                result,
-                requestedByUser: self.calibrationRetryAllowedWhenPreferenceOff
-            )
-        }
-    }
-
-    private func finishCalibrationAttempts(for offsetKey: String) {
-        calibrationRetryTask?.cancel()
-        calibrationRetryTask = nil
-        pendingCalibrationSample = nil
-        islandSyncState = .useManual
-        if trackOffsetStore.offset(forTrackKey: offsetKey) != nil {
-            offsetCalibrationStatusText = L10n.t("offset_cal.kept_existing")
-        } else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.use_manual")
-        }
+        return calibration.syncSummaryText
     }
 
     // MARK: - Overlay / island
@@ -734,6 +390,82 @@ final class AppModel {
     func setOverlayVisible(_ value: Bool) {
         guard preferences.isOverlayVisible != value else { return }
         preferences.isOverlayVisible = value
+        persist()
+        pushOverlay()
+    }
+
+    func setFloatingLyricsWindowVisible(_ visible: Bool) {
+        guard preferences.showsFloatingLyricsWindow != visible else { return }
+        preferences.showsFloatingLyricsWindow = visible
+        persist()
+        pushOverlay()
+    }
+
+    func setFloatingLyricsLocked(_ locked: Bool) {
+        guard preferences.floatingLyricsLocked != locked else { return }
+        preferences.floatingLyricsLocked = locked
+        persist()
+        pushOverlay()
+    }
+
+    func setFloatingLyricsFontSize(_ size: Double) {
+        guard size.isFinite else { return }
+        let value = AppPreferences.clampedFloatingLyricsFontSize(size)
+        guard preferences.floatingLyricsFontSize != value else { return }
+        preferences.floatingLyricsFontSize = value
+        persist()
+        pushOverlay()
+    }
+
+    func setFloatingLyricsFont(_ font: FloatingLyricsFont) {
+        guard preferences.floatingLyricsFont != font else { return }
+        preferences.floatingLyricsFont = font
+        persist()
+        pushOverlay()
+    }
+
+    func setFloatingLyricsColor(_ color: FloatingLyricsColor) {
+        guard preferences.floatingLyricsColor != color else { return }
+        preferences.floatingLyricsColor = color
+        persist()
+        pushOverlay()
+    }
+
+    func setFloatingLyricsWindowPosition(_ position: FloatingLyricsWindowPosition) {
+        guard !preferences.floatingLyricsLocked, position.x.isFinite, position.y.isFinite,
+              preferences.floatingLyricsWindowPosition != position else { return }
+        preferences.floatingLyricsWindowPosition = position
+        persist()
+        pushOverlay()
+    }
+
+    func resetFloatingLyricsWindowPosition() {
+        preferences.floatingLyricsWindowPosition = nil
+        persist()
+        pushOverlay()
+    }
+
+    func resetFloatingLyricsWindowSize() {
+        guard preferences.floatingLyricsWindowSize != nil else { return }
+        preferences.floatingLyricsWindowSize = nil
+        persist()
+        pushOverlay()
+    }
+
+    func setFloatingLyricsBackgroundOpacity(_ opacity: Double) {
+        guard opacity.isFinite else { return }
+        let bounded = min(1, max(0, opacity))
+        guard preferences.floatingLyricsBackgroundOpacity != bounded else { return }
+        preferences.floatingLyricsBackgroundOpacity = bounded
+        persist()
+        pushOverlay()
+    }
+
+    func setFloatingLyricsShadow(_ strength: Double) {
+        guard strength.isFinite else { return }
+        let value = AppPreferences.clampedFloatingLyricsShadow(strength)
+        guard preferences.floatingLyricsShadow != value else { return }
+        preferences.floatingLyricsShadow = value
         persist()
         pushOverlay()
     }
@@ -769,7 +501,6 @@ final class AppModel {
         guard preferences.overlayHoverMode != mode else { return }
         preferences.overlayHoverMode = mode
         isHoveringIsland = false
-        suppressHoverExpand = false
         persist()
         applyOverlayPreferences()
         pushOverlay()
@@ -810,48 +541,23 @@ final class AppModel {
     /// pointer leaves the hit area, so hover does not immediately re-open.
     func collapseIslandFromUser() {
         if preferences.preferExpanded { return }
-        suppressHoverExpand = true
+        overlay.dismissHover()
         isHoveringIsland = false
         transientExpandUntil = nil
         transientExpandTask?.cancel()
         pushOverlay()
     }
 
-    /// Called by the overlay mouse monitor: pointer over notch/card ↔ expand.
+    /// The controller sends transitions after applying dwell and exit delays.
     func setIslandPointerInside(_ inside: Bool) {
-        var changed = false
-
-        if inside {
-            // After ✕, ignore “still inside” until the pointer has left once.
-            if suppressHoverExpand {
-                return
-            }
-            if !isHoveringIsland {
-                isHoveringIsland = true
-                changed = true
-            }
-        } else {
-            // Left the island — allow hover-expand again on next entry.
-            if suppressHoverExpand {
-                suppressHoverExpand = false
-                changed = true
-            }
-            if isHoveringIsland {
-                isHoveringIsland = false
-                changed = true
-            }
-            if transientExpandUntil != nil {
-                transientExpandUntil = nil
-                transientExpandTask?.cancel()
-                changed = true
-            }
+        guard isHoveringIsland != inside || (!inside && transientExpandUntil != nil) else { return }
+        isHoveringIsland = inside
+        if !inside {
+            transientExpandUntil = nil
+            transientExpandTask?.cancel()
         }
-
-        if changed {
-            // Dynamic Island–style spring (smooth overshoot, reference-app silkiness).
-            withAnimation(.spring(response: 0.45, dampingFraction: 0.78, blendDuration: 0)) {
-                pushOverlay()
-            }
+        withAnimation(.spring(response: 0.45, dampingFraction: 0.78, blendDuration: 0)) {
+            pushOverlay()
         }
     }
 
@@ -897,6 +603,33 @@ final class AppModel {
         mutateAppearance { $0.glassVariant = variant }
     }
 
+    func setLyricsTheme(_ theme: LyricsTheme, for displayID: String?) {
+        if let displayID {
+            guard !displayID.isEmpty, preferences.screenThemes[displayID] != theme else { return }
+            preferences.screenThemes[displayID] = theme
+            persist()
+            applyOverlayPreferences()
+            pushOverlay()
+        } else if preferences.appearance.theme != theme {
+            mutateAppearance { $0.theme = theme }
+        }
+    }
+
+    func setScreenThemeEnabled(_ enabled: Bool, for displayID: String) {
+        if enabled {
+            setLyricsTheme(preferences.theme(for: displayID), for: displayID)
+        } else if preferences.screenThemes.removeValue(forKey: displayID) != nil {
+            persist()
+            applyOverlayPreferences()
+            pushOverlay()
+        }
+    }
+
+    func setHighlightsWords(_ enabled: Bool) {
+        guard preferences.appearance.highlightsWords != enabled else { return }
+        mutateAppearance { $0.highlightsWords = enabled }
+    }
+
     func setOpacity(_ value: Double) {
         mutateAppearance { $0.opacity = value }
     }
@@ -929,6 +662,69 @@ final class AppModel {
         persist()
         applyOverlayPreferences()
         pushOverlay()
+    }
+
+    /// Reset only the preferences owned by a page. Never erase saved tracks,
+    /// user-authored timelines, permissions, or other pages' display choices.
+    func resetSettings(for page: SettingsTab) {
+        let defaults = AppPreferences.default
+        switch page {
+        case .general:
+            setPreferredLanguage(defaults.preferredLanguage)
+            setLaunchAtLoginEnabled(defaults.launchAtLogin)
+            preferences.hotKeyEnabled = defaults.hotKeyEnabled
+            preferences.hotKeyBindings = defaults.hotKeyBindings
+            persist()
+            if playbackCoordinator.isRunning { configureHotKey() }
+        case .overlay:
+            preferences.isOverlayVisible = defaults.isOverlayVisible
+            preferences.screenPlacement = defaults.screenPlacement
+            preferences.hideInFullscreen = defaults.hideInFullscreen
+            preferences.showsFloatingLyricsWindow = defaults.showsFloatingLyricsWindow
+            preferences.floatingLyricsLocked = defaults.floatingLyricsLocked
+            preferences.floatingLyricsWindowSize = nil
+            preferences.floatingLyricsWindowPosition = nil
+            preferences.preferExpanded = defaults.preferExpanded
+            preferences.overlayHoverMode = defaults.overlayHoverMode
+            preferences.expandOnTrackChange = defaults.expandOnTrackChange
+            preferences.verticalOffset = defaults.verticalOffset
+            preferences.islandExtraWidth = defaults.islandExtraWidth
+            isHoveringIsland = false
+            transientExpandTask?.cancel()
+            transientExpandUntil = nil
+            mutateAppearance {
+                $0.clickThrough = defaults.appearance.clickThrough
+                $0.showAdjacentLines = defaults.appearance.showAdjacentLines
+                $0.showTrackTitle = defaults.appearance.showTrackTitle
+                $0.showTimingControls = defaults.appearance.showTimingControls
+            }
+        case .lyrics:
+            setAutoCalibrateLyricOffset(defaults.autoCalibrateLyricOffset)
+            setShowTranslation(defaults.showTranslation)
+            setTranslationTargetLanguage(defaults.translationTargetLanguage)
+            setDisplayTraditionalChinese(defaults.displayTraditionalChinese)
+            setLyricOffsetSeconds(defaults.lyricOffsetSeconds)
+            setLyricsSourcePreference(defaults.lyricsSourcePreference)
+        case .appearance:
+            preferences.screenThemes = defaults.screenThemes
+            preferences.floatingLyricsFontSize = defaults.floatingLyricsFontSize
+            preferences.floatingLyricsFont = defaults.floatingLyricsFont
+            preferences.floatingLyricsColor = defaults.floatingLyricsColor
+            preferences.floatingLyricsBackgroundOpacity = defaults.floatingLyricsBackgroundOpacity
+            preferences.floatingLyricsShadow = defaults.floatingLyricsShadow
+            preferences.lyricColorFromArtwork = defaults.lyricColorFromArtwork
+            mutateAppearance {
+                $0.theme = defaults.appearance.theme
+                $0.highlightsWords = defaults.appearance.highlightsWords
+                $0.fontSize = defaults.appearance.fontSize
+                $0.opacity = defaults.appearance.opacity
+                $0.liquidGlassOnNotch = defaults.appearance.liquidGlassOnNotch
+                $0.liquidGlassOnFloating = defaults.appearance.liquidGlassOnFloating
+                $0.glassVariant = defaults.appearance.glassVariant
+            }
+        case .players:
+            setPlayerSelectionPreference(defaults.playerSelectionPreference)
+        }
     }
 
     func toggleHotKey() {
@@ -993,56 +789,95 @@ final class AppModel {
         }
     }
 
-    func clearStoredLyricsAndOffsets() {
-        lyricsFetchTask?.cancel()
-        lyricsFetchTask = nil
-        translationTask?.cancel()
-        translationTask = nil
-        stopOffsetCalibrationIfActive()
-        calibrationRetryTask?.cancel()
-        calibrationRetryTask = nil
-        clearCalibrationCaptureContext()
-        resetCalibrationEvidence()
-        calibrationSucceededKeys.removeAll()
-        tapSyncStore.clearAll()
-        clearTapSyncSession()
-        let operationID = beginManualTimelineOperation()
-        forcedCalibrationAfterLyricsFetchKey = nil
-        islandSyncState = .none
-        offsetCalibrationStatusText = nil
-        trackOffsetStore.clearAll()
-        applyCurrentTrackOffset(nil)
-        lyrics = .skipped
-        lyricsSearch.stop()
-        currentTranslation = nil
-        lastTranslatedSource = nil
-        pushOverlay()
-        let lyricsService = self.lyricsService
+    func clearLyricsCaches() {
+        // Stop this line's request and prefetch before queuing the purge.
+        // Keep its display and source so repainting won't refill the cache.
+        displays.translation.cancel(keepingCurrentLine: true)
+        let lyricsService = self.lyricsCoordinator.service
         let artworkService = self.artworkService
-        manualTimelineMutationQueue.enqueue { [weak self] in
-            await lyricsService.clearStoredLyrics()
+        manualTimelineMutationQueue.enqueue { [legacyResponseCache] in
+            await lyricsService.clearCachedResults()
             await artworkService.clearCache()
             await TranslationService.shared.clearCache()
+            legacyResponseCache?.removeAllCachedResponses()
+        }
+    }
+
+    func clearStoredTrackOffsets() {
+        calibration.reset(clearStoredOffsets: true)
+        pushOverlay()
+    }
+
+    func clearStoredLyricsAndOffsets() {
+        clearStoredManualLyrics(includingOffsetsAndCaches: true)
+    }
+
+    func clearStoredManualLyrics(includingOffsetsAndCaches: Bool = false) {
+        if includingOffsetsAndCaches {
+            cancelArtworkFetch()
+            artworkImage = nil
+        }
+        lyricsCoordinator.cancelFetch()
+        isFetchingLyrics = false
+        displays.translation.cancel()
+        calibration.reset(clearStoredOffsets: includingOffsetsAndCaches)
+        tapSyncStore.clearAll()
+        store.lyricsHistory.clearAll()
+        clearTapSyncSession()
+        let operationID = beginManualTimelineOperation(reloadAfterMutation: true)
+        lyrics = .skipped
+        if lyricsSearch.isActive { prepareLyricsSearch() }
+        lyricsTimelineOperationStatusText = nil
+        overlayLRCImportError = nil
+        pushOverlay()
+        let lyricsService = self.lyricsCoordinator.service
+        let artworkService = self.artworkService
+        manualTimelineMutationQueue.enqueue { [weak self, legacyResponseCache] in
+            await lyricsService.clearStoredLyrics()
+            if includingOffsetsAndCaches {
+                await artworkService.clearCache()
+                await TranslationService.shared.clearCache()
+                legacyResponseCache?.removeAllCachedResponses()
+            }
             guard let self,
                   self.manualTimelineRequestID == operationID
             else { return }
+            self.refreshAfterMutation(operationID)
+        }
+    }
+
+    private func refreshAfterMutation(_ operationID: Int) {
+        guard !manualTimelineMutationQueue.isTerminating else { return }
+        postMutationRefresh?.cancel()
+        postMutationRefresh = Task { [weak self] in
+            guard let self, self.manualTimelineRequestID == operationID,
+                  !self.manualTimelineMutationQueue.isTerminating, !Task.isCancelled else { return }
             await self.tick(forceLyrics: true)
         }
     }
 
     func quit() {
-        stop()
         NSApp.terminate(nil)
     }
 
     // MARK: - Poll
 
     func tick(forceLyrics: Bool = false) async {
+        guard !manualTimelineMutationQueue.isTerminating else { return }
+        if forceLyrics { lyricsReload = .ready }
         tickRequestID &+= 1
         let requestID = tickRequestID
+        defer {
+            if requestID == tickRequestID, !Task.isCancelled {
+                playbackCoordinator.didRefresh(nowPlaying)
+            }
+        }
+        let previousSource = nowPlaying.source
         let previousReadyKey = nowPlaying.availability == .ready ? trackKey(nowPlaying) : nil
         let wasPlaying = nowPlaying.availability == .ready && nowPlaying.track.isPlaying
-        let fetchedSnapshot = await loadNowPlayingSnapshot()
+        let fetchedSnapshot = await playbackCoordinator.snapshot(
+            preferredSource: preferences.playerSelectionPreference.preferredSource
+        )
         guard requestID == tickRequestID, !Task.isCancelled else { return }
         let snap: NowPlayingSnapshot
         if fetchedSnapshot.availability == .ready {
@@ -1077,47 +912,57 @@ final class AppModel {
             playbackClock = PlaybackClock()
             snap = fetchedSnapshot
         }
-        await lyricsService.setPlayerSource(snap.source)
-        guard requestID == tickRequestID, !Task.isCancelled else { return }
-        if snap.availability == .ready {
-            invalidateAutomaticOffsetIfAudioRouteChanged(for: snap.track)
+        if snap.source != previousSource {
+            await lyricsCoordinator.service.setPlayerSource(snap.source)
+            guard requestID == tickRequestID, !Task.isCancelled else { return }
+        }
+        let reloadLyrics = lyricsReload == .ready
+        if reloadLyrics, snap.availability == .ready {
+            let revision = manualTimelineRequestID
+            await lyricsCoordinator.service.clearCache(for: snap.track)
+            // Do not commit the track key or overwrite a newer manual selection
+            // if the cache clear yielded to another poll or timeline edit.
+            guard requestID == tickRequestID, revision == manualTimelineRequestID,
+                  !Task.isCancelled else { return }
+        }
+        let key = trackKey(snap)
+        // Until a track change is committed, calibration still belongs to the
+        // previous track. Never retire the incoming song's offset on its behalf.
+        if snap.availability == .ready, key == lastTrackKey {
+            calibration.checkAudioRoute(for: snap.track)
         }
 
-        let key = trackKey(snap)
-        if forceLyrics || key != lastTrackKey {
+        if lyricsSearch.isActive, key == lastTrackKey, !reloadLyrics, snap.availability == .ready,
+           lyricsSearch.targetDuration != LyricsInputLimits.validDuration(snap.track.duration) {
+            lyricsSearch.trackDidChange(to: snap.track, trackKey: key)
+        }
+        if reloadLyrics || key != lastTrackKey {
+            // A non-ready player will reload on the next track-key change.
+            // There is no suspension between accepting this poll and fetching.
+            lyricsReload = .idle
             let previous = lastTrackKey
             lastTrackKey = key
             lyricsSearch.trackDidChange(
                 to: snap.availability == .ready ? snap.track : nil,
                 trackKey: snap.availability == .ready ? key : nil
             )
-            currentTranslation = nil
-            lastTranslatedSource = nil
+            if lyricsSearch.isActive, previous != key {
+                lyricsSearch.previousVersion = snap.trackIdentity.flatMap { store.lyricsHistory.previous(for: $0) }
+            }
+            displays.translation.cancel()
             if previous != key {
                 lyricsTimelineOperationStatusText = nil
+                overlayLRCImportError = nil
                 beginManualTimelineOperation()
                 if tapSyncProject != nil {
                     clearTapSyncSession(status: L10n.t("tap_sync.track_changed"))
                 }
-                stopOffsetCalibrationIfActive()
-                calibrationRetryTask?.cancel()
-                clearCalibrationCaptureContext()
-                forcedCalibrationAfterLyricsFetchKey = nil
-                resetCalibrationEvidence()
-                islandSyncState = .none
-                // The track ID alone is insufficient to validate an offset. Wait
-                // until this track's exact lyric timeline has been loaded.
-                applyCurrentTrackOffset(nil)
+                calibration.trackDidChange()
+                cancelArtworkFetch()
                 artworkImage = nil
-                artworkTrackKey = nil
-                artworkRetryAfter = nil
             }
             if snap.availability == .ready {
-                if forceLyrics {
-                    await lyricsService.clearCache()
-                    artworkTrackKey = nil
-                    artworkRetryAfter = nil
-                }
+                if reloadLyrics { cancelArtworkFetch() }
                 // Clear stale lines + show loading while fetch runs.
                 if previous != key {
                     lyrics = LyricsSnapshot(availability: .skipped, detail: "loading")
@@ -1128,44 +973,28 @@ final class AppModel {
                 // Fetch off the poll loop so position sampling + clock keep moving.
                 startLyricsFetch(for: snap.track, trackKey: key, alsoArtwork: true)
             } else {
-                lyricsFetchTask?.cancel()
-                lyricsFetchTask = nil
+                lyricsCoordinator.cancelFetch()
                 lyrics = .skipped
                 isFetchingLyrics = false
                 transientExpandUntil = nil
+                cancelArtworkFetch()
                 artworkImage = nil
-                artworkTrackKey = nil
-                artworkRetryAfter = nil
-                applyCurrentTrackOffset(nil)
             }
-        } else if snap.availability == .ready, artworkImage == nil {
-            await refreshArtwork(for: snap)
+        }
+        if snap.availability == .ready {
+            startArtworkFetch(for: snap)
         }
 
-        // A lyrics fetch or retry may have landed while the player was paused.
-        // Resume is a new opportunity; otherwise same-key polls never revisit
-        // automatic calibration for the rest of the track.
+        // Resume can start automatic calibration, never a past manual request.
         if snap.availability == .ready,
            snap.track.isPlaying,
            !wasPlaying,
            previousReadyKey == key
         {
-            let offsetKey = TrackLyricOffsetStore.trackKey(for: snap.track)
-            let resumeUserRequestedCalibration = calibrationEvidenceKey == offsetKey
-                && calibrationRetryAllowedWhenPreferenceOff
-            let result = maybeStartAutoCalibration(
-                for: snap.track,
-                trackKey: key,
-                force: resumeUserRequestedCalibration
-            )
-            presentCalibrationStartResult(
-                result,
-                requestedByUser: resumeUserRequestedCalibration
-            )
+            calibration.startIfEnabled()
         }
 
         pushOverlay()
-        refreshTranslationIfNeeded()
     }
 
     /// Background lyrics fetch. Does **not** block the poll loop / playback clock.
@@ -1175,48 +1004,32 @@ final class AppModel {
         trackKey key: String,
         alsoArtwork: Bool
     ) -> Task<Void, Never> {
-        lyricsFetchTask?.cancel()
         isFetchingLyrics = true
         pushOverlay()
 
-        let task = Task { [weak self] in
-            guard let self else { return }
-            let result = await self.loadLyricsSnapshot(for: track)
-            guard self.isCurrentLyricsRequest(key) else { return }
+        return lyricsCoordinator.fetch(track) { [weak self] result in
+            guard let self, self.isCurrentLyricsRequest(key) else { return }
 
-            let previousFingerprint = self.lyrics.timelineFingerprint(duration: track.duration)
-            let nextFingerprint = result.timelineFingerprint(duration: track.duration)
-            if previousFingerprint != nextFingerprint {
-                self.stopOffsetCalibrationIfActive()
-                self.calibrationRetryTask?.cancel()
-                self.clearCalibrationCaptureContext()
-                self.resetCalibrationEvidence()
-                self.calibrationSucceededKeys.remove(
-                    TrackLyricOffsetStore.trackKey(for: track)
-                )
-            }
+            self.calibration.lyricsLoaded(result, replacing: self.lyrics, for: track)
             self.lyrics = result
             self.isFetchingLyrics = false
-            _ = self.reloadTrackAutoOffset(for: track)
             // Publish the completed lyrics immediately. A fresh player sample or
             // artwork request may be slow, and paused tracks have no 20 Hz display
             // tick to clear the loading state on their behalf.
             self.pushOverlay()
-            self.refreshTranslationIfNeeded()
 
             // Re-sample player position so the first painted line matches “now”,
             // not the (possibly multi-second-old) position from when fetch started.
-            let fresh = await self.loadNowPlayingSnapshot()
+            let fresh = await self.playbackCoordinator.snapshot(
+                preferredSource: self.preferences.playerSelectionPreference.preferredSource
+            )
             guard self.isCurrentLyricsRequest(key) else { return }
             guard fresh.availability == .ready else {
-                self.finishForcedCalibrationFetch(
-                    for: key,
-                    blockedBy: .playbackUnavailable
-                )
+                self.calibration.lyricsFetchLostPlayback(for: key)
                 return
             }
             guard self.trackKey(fresh) == key else {
-                self.clearForcedCalibrationFetch(for: key)
+                self.calibration.lyricsFetchChangedTrack(for: key)
                 return
             }
             // The extra query can start first yet finish after the regular poll
@@ -1225,85 +1038,20 @@ final class AppModel {
             _ = self.applyReadyNowPlayingSnapshot(fresh)
 
             self.pushOverlay()
-            self.refreshTranslationIfNeeded()
-            let forceCalibration = self.forcedCalibrationAfterLyricsFetchKey == key
-            if forceCalibration {
-                self.forcedCalibrationAfterLyricsFetchKey = nil
-            }
-            // Do not let an unrelated artwork download postpone timeline
-            // calibration; it can continue while the microphone pass runs.
-            let calibrationResult = self.maybeStartAutoCalibration(
-                for: self.nowPlaying.track,
-                trackKey: key,
-                force: forceCalibration
-            )
-            self.presentCalibrationStartResult(
-                calibrationResult,
-                requestedByUser: forceCalibration
-            )
+            // Start calibration without waiting for artwork.
+            self.calibration.lyricsFetchCompleted(for: key)
 
             if alsoArtwork {
-                await self.refreshArtwork(for: self.nowPlaying)
-                guard self.isCurrentLyricsRequest(key) else { return }
+                self.startArtworkFetch(for: self.nowPlaying)
             }
             self.pushOverlay()
-            self.refreshTranslationIfNeeded()
         }
-        lyricsFetchTask = task
-        return task
     }
 
     private func isCurrentLyricsRequest(_ key: String) -> Bool {
         !Task.isCancelled
             && lastTrackKey == key
             && trackKey(nowPlaying) == key
-    }
-
-    private func loadLyricsSnapshot(for track: Track) async -> LyricsSnapshot {
-        let startedAt = Date()
-        let fetched: LyricsSnapshot
-        if let lyricsSnapshotOverride {
-            fetched = await lyricsSnapshotOverride(track)
-        } else {
-            fetched = await lyricsService.snapshot(for: track)
-        }
-        let snapshot: LyricsSnapshot
-        if let project = tapSyncStore.project(
-            for: track,
-            source: track.source,
-            matching: fetched
-        ), !project.anchors.isEmpty,
-           let resolved = try? project.syncedSnapshot()
-        {
-            snapshot = resolved
-        } else {
-            snapshot = fetched
-        }
-        AppDiagnostics.shared.recordLyrics(
-            availability: snapshot.availability,
-            source: snapshot.source,
-            lineCount: snapshot.lines.count,
-            latencyMilliseconds: Int(Date().timeIntervalSince(startedAt) * 1_000)
-        )
-        return snapshot
-    }
-
-    private func loadNowPlayingSnapshot() async -> NowPlayingSnapshot {
-        let startedAt = Date()
-        let snapshot: NowPlayingSnapshot
-        if let nowPlayingSnapshotOverride {
-            snapshot = await nowPlayingSnapshotOverride()
-        } else {
-            snapshot = await nowPlayingService.snapshot(
-                preferredSource: preferences.playerSelectionPreference.preferredSource
-            )
-        }
-        AppDiagnostics.shared.recordPlayback(
-            availability: snapshot.availability,
-            source: snapshot.source,
-            latencyMilliseconds: Int(Date().timeIntervalSince(startedAt) * 1_000)
-        )
-        return snapshot
     }
 
     /// Applies a ready snapshot only when its same-track position sample is not
@@ -1320,6 +1068,9 @@ final class AppModel {
         }
         guard playbackClock.sample(from: snapshot.track) else { return false }
         nowPlaying = snapshot
+        // A pending permission prompt or confirmation timer may outlive a
+        // short pause. Invalidate it as soon as the player reports the pause.
+        if !snapshot.track.isPlaying { calibration.playbackPaused() }
         return true
     }
 
@@ -1329,201 +1080,49 @@ final class AppModel {
         return candidateDate < currentDate
     }
 
-    private func finishForcedCalibrationFetch(
-        for key: String,
-        blockedBy reason: AutoCalibrationBlockReason
-    ) {
-        guard forcedCalibrationAfterLyricsFetchKey == key else { return }
-        forcedCalibrationAfterLyricsFetchKey = nil
-        presentCalibrationStartResult(.blocked(reason), requestedByUser: true)
-        pushOverlay()
+    private func cancelArtworkFetch() {
+        artworkRequestID &+= 1
+        artworkFetchTask?.cancel()
+        artworkFetchTask = nil
+        artworkTrackKey = nil
+        artworkRetryAfter = nil
     }
 
-    private func clearForcedCalibrationFetch(for key: String) {
-        guard forcedCalibrationAfterLyricsFetchKey == key else { return }
-        forcedCalibrationAfterLyricsFetchKey = nil
-        offsetCalibrationStatusText = nil
-        islandSyncState = .none
-        pushOverlay()
-    }
-
-    /// Speaker-only mic calibration with bounded retries and confirmation for noisy results.
-    private func maybeStartAutoCalibration(
-        for track: Track,
-        trackKey _: String,
-        force: Bool
-    ) -> AutoCalibrationStartResult {
-        guard preferences.autoCalibrateLyricOffset || force else { return .noAction }
-        guard track.isPlaying || playbackClock.isPlaying else {
-            return .blocked(.paused)
-        }
-        guard lyrics.source != TapSyncProject.outputSource else {
-            return force ? .blocked(.manuallyTimedTimeline) : .noAction
-        }
-        guard lyrics.availability == .synced else {
-            return .blocked(.noTimedLyrics)
-        }
-
-        let offsetKey = TrackLyricOffsetStore.trackKey(for: track)
-        let lyricTimes = usableTimedLyricTimes
-        guard let lyricsFingerprint = lyrics.timelineFingerprint(duration: track.duration) else {
-            return .blocked(.tooFewTimedLines(lyricTimes.count))
-        }
-        let audioRoute = currentAudioCalibrationEnvironment
-        if calibrationEvidenceKey != offsetKey
-            || calibrationEvidenceLyricsFingerprint != lyricsFingerprint
-            || calibrationEvidenceAudioRoute != audioRoute
-        {
-            let preserveUserRequestedRetries = calibrationEvidenceKey == offsetKey
-                && calibrationRetryAllowedWhenPreferenceOff
-            resetCalibrationEvidence(
-                for: offsetKey,
-                lyricsFingerprint: lyricsFingerprint,
-                audioRoute: audioRoute,
-                allowsRetryWhenDisabled: preserveUserRequestedRetries
-            )
-        }
-
-        // A trusted saved value wins unless the user explicitly requests recalibration.
-        if !force, let existing = trackOffsetStore.offset(forTrackKey: offsetKey) {
-            if LyricCalibrationPolicy.acceptsStoredOffset(
-                existing,
-                lyricsFingerprint: lyricsFingerprint,
-                audioRoute: audioRoute
-            ) {
-                applyCurrentTrackOffset(existing)
-                if existing.source == "auto" {
-                    calibrationSucceededKeys.insert(offsetKey)
-                }
-                return .noAction
-            }
-            trackOffsetStore.remove(forTrackKey: offsetKey)
-            calibrationSucceededKeys.remove(offsetKey)
-            applyCurrentTrackOffset(nil)
-            islandSyncState = .none
-        }
-        if !force, calibrationSucceededKeys.contains(offsetKey) { return .noAction }
-
-        switch offsetCalibrator.state {
-        case .listening, .waitingForLyrics, .requestingPermission:
-            return force ? .blocked(.calibratorBusy) : .noAction
-        default:
-            break
-        }
-
-        guard lyricTimes.count >= 3 else {
-            return .blocked(.tooFewTimedLines(lyricTimes.count))
-        }
-
-        // Headphones / BT: skip mic; island chips still work for manual nudge.
-        let micCalibrationLikelyUseful = micCalibrationLikelyUsefulOverride?()
-            ?? AudioOutputProbe.micCalibrationLikelyUseful
-        guard micCalibrationLikelyUseful else {
-            return .blocked(.headphones)
-        }
-
-        guard LyricCalibrationPolicy.allowsAnotherAttempt(
-            afterStartedAttempts: calibrationAttemptCount
-        ) else {
-            finishCalibrationAttempts(for: offsetKey)
-            return .noAction
-        }
-
-        calibratingOffsetKey = offsetKey
-        calibratingLyricsFingerprint = lyricsFingerprint
-        calibratingAudioRoute = audioRoute
-        calibrationAttemptCount += 1
-        offsetCalibrator.start(
-            lyricTimes: lyricTimes,
-            position: { [weak self] in self?.playbackClock.position() ?? 0 },
-            isPlaying: { [weak self] in
-                guard let self else { return false }
-                return self.playbackClock.isPlaying
-            },
-            // Slow songs often have fewer than three lyric onsets in 14 seconds.
-            // Use the calibrator's bounded maximum so those tracks can qualify.
-            duration: 18,
-            currentTotalOffset: effectiveLyricOffset
-        )
-        return .started
-    }
-
-    private func presentCalibrationStartResult(
-        _ result: AutoCalibrationStartResult,
-        requestedByUser: Bool
-    ) {
-        switch result {
-        case .started, .noAction:
-            break
-        case .blocked(.headphones):
-            islandSyncState = .useManual
-            offsetCalibrationStatusText = L10n.t("offset_cal.skip_headphones")
-        case .blocked(.paused) where requestedByUser:
-            islandSyncState = .useManual
-            offsetCalibrationStatusText = L10n.t("offset_cal.skip_paused")
-        case .blocked(.noTimedLyrics) where requestedByUser:
-            islandSyncState = .useManual
-            offsetCalibrationStatusText = L10n.t("offset_cal.no_timed_lyrics")
-        case .blocked(.tooFewTimedLines(let count)) where requestedByUser:
-            islandSyncState = .useManual
-            offsetCalibrationStatusText = L10n.t("offset_cal.too_few_timed_lines", count)
-        case .blocked(.manuallyTimedTimeline) where requestedByUser:
-            islandSyncState = .synced
-            offsetCalibrationStatusText = L10n.t("offset_cal.manual_timeline")
-        case .blocked(.calibratorBusy) where requestedByUser:
-            islandSyncState = .waiting
-        case .blocked(.playbackUnavailable) where requestedByUser:
-            islandSyncState = .useManual
-            offsetCalibrationStatusText = L10n.t("offset_cal.need_playing")
-        case .blocked:
-            break
-        }
-    }
-
-    private func resetCalibrationEvidence(
-        for offsetKey: String? = nil,
-        lyricsFingerprint: String? = nil,
-        audioRoute: String? = nil,
-        allowsRetryWhenDisabled: Bool = false
-    ) {
-        calibrationEvidenceKey = offsetKey
-        calibrationEvidenceLyricsFingerprint = lyricsFingerprint
-        calibrationEvidenceAudioRoute = audioRoute
-        calibrationAttemptCount = 0
-        pendingCalibrationSample = nil
-        calibrationRetryAllowedWhenPreferenceOff = allowsRetryWhenDisabled
-    }
-
-    private func refreshArtwork(for snap: NowPlayingSnapshot) async {
+    /// Artwork has its own task so a slow download never holds up player polls
+    /// or lyrics completion. Repeated polls reuse the pending same-track task.
+    @discardableResult
+    func startArtworkFetch(for snap: NowPlayingSnapshot) -> Task<Void, Never>? {
         guard snap.availability == .ready else {
+            cancelArtworkFetch()
             artworkImage = nil
-            artworkTrackKey = nil
-            artworkRetryAfter = nil
-            return
+            return nil
         }
         let key = trackKey(snap)
         if key == artworkTrackKey {
-            if artworkImage != nil { return }
-            if let artworkRetryAfter, artworkRetryAfter > Date() { return }
+            if let artworkFetchTask { return artworkFetchTask }
+            if artworkImage != nil { return nil }
+            if let artworkRetryAfter, artworkRetryAfter > Date() { return nil }
         }
+        cancelArtworkFetch()
         artworkTrackKey = key
-        artworkRetryAfter = nil
-        let image: NSImage?
-        if let artworkImageOverride {
-            image = await artworkImageOverride(snap.track, snap.source)
-        } else {
-            image = await artworkService.image(for: snap.track, source: snap.source)
+        let requestID = artworkRequestID
+        let task = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let image: NSImage?
+            if let artworkImageOverride = self.artworkImageOverride {
+                image = await artworkImageOverride(snap.track, snap.source)
+            } else {
+                image = await self.artworkService.image(for: snap.track, source: snap.source)
+            }
+            guard !Task.isCancelled, self.artworkRequestID == requestID else { return }
+            self.artworkFetchTask = nil
+            guard self.lastTrackKey == key, self.trackKey(self.nowPlaying) == key else { return }
+            self.artworkImage = image
+            self.artworkRetryAfter = image == nil ? Date().addingTimeInterval(60) : nil
+            self.pushOverlay()
         }
-        guard !Task.isCancelled,
-              artworkTrackKey == key,
-              lastTrackKey == key,
-              trackKey(nowPlaying) == key
-        else { return }
-        // Always assign + push so the wing art appears as soon as the download finishes
-        // (even if a concurrent poll already pushed a nil-art frame).
-        artworkImage = image
-        artworkRetryAfter = image == nil ? Date().addingTimeInterval(60) : nil
-        pushOverlay()
+        artworkFetchTask = task
+        return task
     }
 
     private func pulseExpand(seconds: TimeInterval) {
@@ -1543,6 +1142,14 @@ final class AppModel {
     }
 
     private func wireOverlayCallbacks() {
+        displays.floatingLyricsWindow.onGeometryChange = { [weak self] position, size in
+            guard let self else { return }
+            self.preferences.floatingLyricsWindowPosition = position
+            if let size { self.preferences.floatingLyricsWindowSize = size }
+            self.persist()
+            self.pushOverlay()
+        }
+
         overlay.onToggleExpand = { [weak self] in
             self?.toggleExpand()
         }
@@ -1564,6 +1171,9 @@ final class AppModel {
         overlay.onRefreshLyrics = { [weak self] in
             self?.refreshNow()
         }
+        overlay.onRecoverLyrics = { [weak self] action in
+            self?.recoverOverlayLyrics(action)
+        }
         overlay.onNudgeTrackOffset = { [weak self] delta in
             self?.nudgeTrackAutoOffset(by: delta)
         }
@@ -1576,14 +1186,43 @@ final class AppModel {
         }
     }
 
-    private func runPlayback(_ command: PlaybackService.Command) async {
+    private func recoverOverlayLyrics(_ action: LyricsRecoveryAction) {
+        guard !isImportingLocalLRC, lyricsRecoveryGuidance.actions.contains(action) else { return }
+        overlayLRCImportError = nil
+        switch action {
+        case .search, .tapSync:
+            openLyricsTool?(action)
+        case .retry:
+            refreshNow()
+        case .importLRC:
+            guard localLRCOpenPanel == nil, let target = localLRCSelection else { return }
+            let panel = NSOpenPanel()
+            panel.allowedContentTypes = [UTType(filenameExtension: "lrc") ?? .plainText]
+            localLRCOpenPanel = panel
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin { [weak self, weak panel] response in
+                guard let self else { return }
+                self.localLRCOpenPanel = nil
+                guard response == .OK, let url = panel?.url else { return }
+                if !self.importLocalLRC(from: url, for: target, reportsErrorsInOverlay: true) {
+                    let alert = NSAlert()
+                    alert.messageText = L10n.t("lrc_import.track_changed")
+                    alert.runModal()
+                    return
+                }
+                self.pushOverlay()
+            }
+        }
+    }
+
+    func runPlayback(_ command: PlaybackService.Command) async {
         let source = nowPlaying.source ?? .spotify
         do {
-            try await playbackService.perform(command, source: source)
+            try await playbackCoordinator.transport.perform(command, source: source)
             lastError = nil
             // Refresh soon so play/pause glyph and track updates feel instant.
             try? await Task.sleep(for: .milliseconds(120))
-            await tick(forceLyrics: command != .playPause)
+            await tick()
         } catch {
             lastError = error.localizedDescription
         }
@@ -1591,11 +1230,12 @@ final class AppModel {
 
     private func runSeek(to seconds: TimeInterval) async {
         let source = nowPlaying.source ?? .spotify
+        let target = nowPlaying.trackIdentity
         do {
-            try await playbackService.seek(to: seconds, source: source)
+            try await playbackCoordinator.transport.seek(to: seconds, source: source)
             lastError = nil
             // Optimistic UI update before next poll.
-            if nowPlaying.availability == .ready {
+            if let target, target == nowPlaying.trackIdentity {
                 nowPlaying.track.position = max(0, seconds)
                 playbackClock.seek(to: seconds)
             }
@@ -1607,193 +1247,46 @@ final class AppModel {
     }
 
     private func pushOverlay() {
-        guard rendersOverlay else { return }
-        let visible = shouldPresentOverlay
-        // Hide first so a final stale frame isn't published when entering fullscreen.
-        if !visible { overlay.setVisible(false) }
-        let rawStatus = statusMessage(for: nowPlaying, lyrics: lyrics)
-        // Interpolated playhead + global + saved track + session calibration.
-        let rawPosition = playbackClock.position()
-        let position = max(0, rawPosition + effectiveLyricOffset)
-        let track: Track
-        switch nowPlaying.availability {
-        case .ready:
-            // Surface live estimated position on the track model (progress bar / time).
-            var live = nowPlaying.track
-            live.position = rawPosition
-            track = live
-        case .playerNotRunning, .noTrack, .error:
-            track = .empty
-        }
-        // Prefer real LRC; for plain-only tracks estimate a timeline so the island shows words.
-        let displayLines = displayLinesForOverlay(duration: track.duration)
-        var status: String? = rawStatus
-        if isFetchingLyrics {
-            status = L10n.t("status.loading_lyrics")
-        }
-        if preferences.displayTraditionalChinese {
-            if let s = status {
-                status = TrackQueryNormalizer.traditionalChinese(s)
-            }
-        }
-        let accent: Color? = preferences.lyricColorFromArtwork ? artworkAccent : nil
-
-        var translation = currentTranslation
-        if translation != nil,
-           lastTranslatedSource != activeRawLyricSource(
-                position: position,
-                duration: track.duration
-           )
-        {
-            translation = nil
-        }
-        if preferences.displayTraditionalChinese, let t = translation {
-            translation = TrackQueryNormalizer.traditionalChinese(t)
-        }
-
-        overlay.update(
-            track: track,
-            lines: displayLines,
-            position: position,
-            lyricsAvailability: lyrics.availability,
-            statusMessage: status,
-            islandMode: effectiveIslandMode,
-            expandLocked: preferences.preferExpanded,
-            playerSource: nowPlaying.source,
-            artwork: artworkImage,
-            lyricAccent: accent,
-            translationText: preferences.showTranslation ? translation : nil,
-            isLoadingLyrics: isFetchingLyrics,
-            syncStatusText: islandSyncSummaryText,
-            trackOffsetSeconds: trackLyricOffsetSeconds,
-            hasTrackOffset: currentTrackOffsetSource != nil
-        )
-        overlay.setVisible(visible)
-        let atEnd = playbackClock.duration.map { $0 > 0 && rawPosition >= $0 } ?? false
-        let delay = OverlayUpdatePolicy.nextDelay(
-            isPlaying: pollTask != nil && playbackClock.isPlaying && !atEnd,
-            isVisible: visible,
-            mode: effectiveIslandMode,
-            position: rawPosition + effectiveLyricOffset,
-            lines: displayLines,
-            availability: lyrics.availability,
-            isLoading: isFetchingLyrics
-        )
-        displayScheduler.schedule(after: delay) { [weak self] in
-            guard let self else { return }
-            AppDiagnostics.shared.recordDisplayWakeup()
-            if self.preferences.showTranslation { self.refreshTranslationIfNeeded() }
-            self.pushOverlay()
-        }
-    }
-
-    private func rawDisplayLines(duration: TimeInterval?) -> [LyricLine] {
-        lyricsDisplayCache.raw(snapshot: lyrics, duration: duration)
-    }
-
-    private func displayLinesForOverlay(duration: TimeInterval?) -> [LyricLine] {
-        lyricsDisplayCache.display(
-            snapshot: lyrics,
-            duration: duration,
-            traditional: preferences.displayTraditionalChinese
+        guard rendersOverlay, !manualTimelineMutationQueue.isTerminating else { return }
+        displays.update(
+            preferences: preferences, nowPlaying: nowPlaying, playbackClock: playbackClock,
+            isRunning: playbackCoordinator.isRunning, lyrics: lyrics, isFetchingLyrics: isFetchingLyrics,
+            isImportingLocalLRC: isImportingLocalLRC, importError: overlayLRCImportError,
+            artworkImage: artworkImage, artworkAccent: artworkAccent, mode: effectiveIslandMode,
+            trackOffset: calibration.currentOffset?.offsetSeconds, syncStatus: islandSyncSummaryText,
+            recovery: lyricsRecoveryGuidance.actions
         )
     }
 
     // MARK: - Translation
 
-    private func activeRawLyricSource(
-        position: TimeInterval,
-        duration: TimeInterval?
-    ) -> String? {
-        let lines = rawDisplayLines(duration: duration)
-        guard let index = LyricLine.activeIndex(in: lines, at: position),
-              lines.indices.contains(index)
-        else { return nil }
-        let source = lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return source.isEmpty ? nil : source
-    }
-
-    private func refreshTranslationIfNeeded() {
-        guard preferences.showTranslation else {
-            cancelTranslationWork()
-            return
-        }
-        guard nowPlaying.availability == .ready else {
-            cancelTranslationWork()
-            return
-        }
-        let pos = max(0, playbackClock.position() + effectiveLyricOffset)
-        let lines = rawDisplayLines(duration: nowPlaying.track.duration)
-        guard let idx = LyricLine.activeIndex(in: lines, at: pos),
-              lines.indices.contains(idx)
-        else {
-            cancelTranslationWork()
-            return
-        }
-        let source = lines[idx].text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !source.isEmpty else {
-            cancelTranslationWork()
-            return
-        }
-        let nextSource = lines.dropFirst(idx + 1)
-            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty && $0 != source })
-        if source == lastTranslatedSource { return }
-        lastTranslatedSource = source
-        translationTask?.cancel()
-        // Never present the previous line's translation under a new source line
-        // while the network request is in flight.
-        currentTranslation = nil
-        pushOverlay()
-        translationTask = Task { [weak self] in
-            guard let self else { return }
-            let target = self.preferences.translationTargetLanguage
-            let text = await TranslationService.shared.translate(source, to: target)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard self.lastTranslatedSource == source,
-                      self.preferences.translationTargetLanguage == target
-                else { return }
-                self.currentTranslation = text
-                self.pushOverlay()
-            }
-            // Warm the bounded TranslationService cache for the next lyric line.
-            // Cancellation on a fast line change immediately yields to the new
-            // current-line request.
-            if let nextSource,
-               !Task.isCancelled,
-               self.preferences.showTranslation,
-               self.preferences.translationTargetLanguage == target,
-               self.lastTranslatedSource == source
-            {
-                _ = await TranslationService.shared.translate(nextSource, to: target)
-            }
-        }
-    }
-
-    private func cancelTranslationWork() {
-        translationTask?.cancel()
-        translationTask = nil
-        currentTranslation = nil
-        lastTranslatedSource = nil
+    private var canTranslateCurrentLyrics: Bool {
+        preferences.allowsTranslation(of: lyrics) && !isFetchingLyrics && nowPlaying.availability == .ready
     }
 
     func setShowTranslation(_ value: Bool) {
         guard preferences.showTranslation != value else { return }
         preferences.showTranslation = value
+        if !value { preferences.allowLocalLyricsTranslation = false }
         persist()
-        if !value { cancelTranslationWork() }
+        if !value { displays.translation.cancel() }
         pushOverlay()
-        refreshTranslationIfNeeded()
+    }
+
+    func setAllowLocalLyricsTranslation(_ value: Bool) {
+        guard preferences.showTranslation, preferences.allowLocalLyricsTranslation != value else { return }
+        preferences.allowLocalLyricsTranslation = value
+        persist()
+        if !preferences.allowsTranslation(of: lyrics) { displays.translation.cancel() }
+        pushOverlay()
     }
 
     func setTranslationTargetLanguage(_ code: String) {
         guard preferences.translationTargetLanguage != code else { return }
         preferences.translationTargetLanguage = code
-        lastTranslatedSource = nil
-        currentTranslation = nil
+        displays.translation.cancel()
         persist()
-        refreshTranslationIfNeeded()
+        pushOverlay()
     }
 
     func setLyricsSourcePreference(_ pref: LyricsSourcePreference) {
@@ -1801,8 +1294,7 @@ final class AppModel {
         preferences.lyricsSourcePreference = pref
         persist()
         Task {
-            await lyricsService.setPreference(pref)
-            await lyricsService.clearCache()
+            await lyricsCoordinator.service.setPreference(pref)
             await tick(forceLyrics: true)
         }
     }
@@ -1816,19 +1308,37 @@ final class AppModel {
 
     // MARK: - Local LRC import
 
-    func importLocalLRC(from fileURL: URL) {
+    var localLRCSelection: LocalLRCSelection? {
+        nowPlaying.trackIdentity.map { LocalLRCSelection(identity: $0, revision: manualTimelineRequestID) }
+    }
+
+    @discardableResult
+    func importLocalLRC(
+        from fileURL: URL, for target: LocalLRCSelection?, reportsErrorsInOverlay: Bool = false
+    ) -> Bool {
+        guard let target, target == localLRCSelection else {
+            lyricsTimelineOperationStatusText = L10n.t("lrc_import.track_changed")
+            return false
+        }
+        importLocalLRC(from: fileURL, reportsErrorsInOverlay: reportsErrorsInOverlay)
+        return true
+    }
+
+    func importLocalLRC(from fileURL: URL, reportsErrorsInOverlay: Bool = false) {
         guard nowPlaying.availability == .ready else {
             lyricsTimelineOperationStatusText = L10n.t("lrc_import.no_track")
             return
         }
         guard !isImportingLocalLRC else { return }
+        overlayLRCImportError = nil
 
         let track = nowPlaying.track
         let source = nowPlaying.source
         let expectedTrackKey = trackKey(nowPlaying)
         let importer = localLRCImporter
         let importOverride = localLRCImportOverride
-        let operationID = beginManualTimelineOperation()
+        // A failed import must not discard a pending return to automatic lyrics.
+        let operationID = beginManualTimelineOperation(reloadAfterMutation: lyricsReload != .idle)
         isImportingLocalLRC = true
         lyricsTimelineOperationStatusText = L10n.t("lrc_import.reading")
 
@@ -1838,6 +1348,17 @@ final class AppModel {
                 if self.manualTimelineRequestID == operationID {
                     self.isImportingLocalLRC = false
                     self.localLRCImportTask = nil
+                    if self.lyricsReload == .afterMutation, !Task.isCancelled {
+                        // The clear may still be queued. Only schedule a refresh
+                        // after it commits, without blocking quit on the fetch.
+                        self.manualTimelineMutationQueue.enqueue { [weak self] in
+                            guard let self, self.manualTimelineRequestID == operationID,
+                                  self.lyricsReload == .afterMutation,
+                                  self.trackKey(self.nowPlaying) == expectedTrackKey else { return }
+                            self.refreshAfterMutation(operationID)
+                        }
+                    }
+                    self.pushOverlay()
                 }
             }
             do {
@@ -1863,18 +1384,20 @@ final class AppModel {
                 // A same-track provider fetch is validated only by track key.
                 // Stop it before pinning the local file so it cannot overwrite
                 // the explicit selection when its network response arrives.
-                self.lyricsFetchTask?.cancel()
-                self.lyricsFetchTask = nil
+                self.lyricsCoordinator.cancelFetch()
                 self.isFetchingLyrics = false
-                self.forcedCalibrationAfterLyricsFetchKey = nil
+                self.calibration.cancelLyricsRequest()
 
-                let lyricsService = self.lyricsService
+                let lyricsService = self.lyricsCoordinator.service
                 let persistence = self.manualTimelineMutationQueue.enqueue { [weak self] in
                     guard let self,
                           self.manualTimelineRequestID == operationID,
                           self.nowPlaying.availability == .ready,
                           self.trackKey(self.nowPlaying) == expectedTrackKey
                     else { return }
+                    guard self.preserveLyricsVersion(replacingWith: imported.snapshot) else { return }
+                    self.tapSyncStore.remove(for: track, source: source)
+                    self.clearTapSyncSession()
                     let applied = await lyricsService.apply(
                         importedLRC: imported,
                         to: track,
@@ -1890,8 +1413,7 @@ final class AppModel {
                         return
                     }
 
-                    self.tapSyncStore.remove(for: track, source: source)
-                    self.clearTapSyncSession()
+                    self.lyricsReload = .idle
                     self.replaceCurrentLyricsTimeline(with: applied, for: track)
                     self.lyricsTimelineOperationStatusText = L10n.t(
                         "lrc_import.success",
@@ -1904,12 +1426,14 @@ final class AppModel {
                 return
             } catch let error as LocalLRCImportError {
                 guard self.manualTimelineRequestID == operationID else { return }
-                self.lyricsTimelineOperationStatusText = self.localLRCImportMessage(
-                    for: error
-                )
+                let message = self.localLRCImportMessage(for: error)
+                self.lyricsTimelineOperationStatusText = message
+                if reportsErrorsInOverlay { self.overlayLRCImportError = message }
             } catch {
                 guard self.manualTimelineRequestID == operationID else { return }
-                self.lyricsTimelineOperationStatusText = L10n.t("lrc_import.unreadable")
+                let message = L10n.t("lrc_import.unreadable")
+                self.lyricsTimelineOperationStatusText = message
+                if reportsErrorsInOverlay { self.overlayLRCImportError = message }
             }
         }
         localLRCImportTask = task
@@ -1952,7 +1476,10 @@ final class AppModel {
     /// keeps a superseded local-file task from leaving the import UI busy or
     /// publishing an error over a newer Tap Sync/search action.
     @discardableResult
-    private func beginManualTimelineOperation() -> Int {
+    private func beginManualTimelineOperation(reloadAfterMutation: Bool = false) -> Int {
+        lyricsReload = reloadAfterMutation ? .afterMutation : .idle
+        postMutationRefresh?.cancel()
+        postMutationRefresh = nil
         cancelLocalLRCImport()
         manualTimelineRequestID &+= 1
         return manualTimelineRequestID
@@ -1961,71 +1488,18 @@ final class AppModel {
     /// Internal completion barrier used by deterministic integration tests.
     func waitForManualTimelinePersistence() async {
         await manualTimelineMutationQueue.waitForIdle()
-    }
-
-    private func enqueueManualLyricsPersistence(
-        _ snapshot: LyricsSnapshot?,
-        for track: Track,
-        source: MusicPlayerSource?
-    ) {
-        let lyricsService = self.lyricsService
-        manualTimelineMutationQueue.enqueue {
-            if let snapshot {
-                _ = await lyricsService.apply(
-                    manualSnapshot: snapshot,
-                    to: track,
-                    source: source
-                )
-            } else {
-                await lyricsService.removePinnedLyrics(for: track, source: source)
-            }
-        }
-    }
-
-    /// Persists the latest editable revision after every anchor mutation. This
-    /// is both autosave and the corrective write that prevents an older queued
-    /// save from winning after Undo or another edit.
-    private func enqueueTapSyncPersistence(
-        _ project: TapSyncProject,
-        for track: Track,
-        source: MusicPlayerSource?
-    ) {
-        if !project.anchors.isEmpty,
-           let snapshot = try? project.syncedSnapshot()
-        {
-            enqueueManualLyricsPersistence(snapshot, for: track, source: source)
-        } else if project.baseLyrics.selectionReason == .manuallySelected {
-            enqueueManualLyricsPersistence(project.baseLyrics, for: track, source: source)
-        } else {
-            enqueueManualLyricsPersistence(nil, for: track, source: source)
-        }
+        await postMutationRefresh?.value
+        tapSyncStore.flush()
     }
 
     private func replaceCurrentLyricsTimeline(
         with snapshot: LyricsSnapshot,
         for track: Track
     ) {
-        let currentFingerprint = lyrics.timelineFingerprint(duration: track.duration)
-        let replacementFingerprint = snapshot.timelineFingerprint(duration: track.duration)
-        let preservesExistingTiming = currentFingerprint != nil
-            && currentFingerprint == replacementFingerprint
-        if !preservesExistingTiming {
-            let offsetKey = TrackLyricOffsetStore.trackKey(for: track)
-            stopOffsetCalibrationIfActive()
-            calibrationRetryTask?.cancel()
-            clearCalibrationCaptureContext()
-            resetCalibrationEvidence()
-            calibrationSucceededKeys.remove(offsetKey)
-            trackOffsetStore.remove(forTrackKey: offsetKey)
-            applyCurrentTrackOffset(nil)
-            islandSyncState = .none
-            offsetCalibrationStatusText = nil
-        }
+        calibration.timelineEdited(snapshot, replacing: lyrics, for: track)
         lyrics = snapshot
-        currentTranslation = nil
-        lastTranslatedSource = nil
+        displays.translation.cancel()
         pushOverlay()
-        refreshTranslationIfNeeded()
     }
 
     // MARK: - Tap Sync
@@ -2059,10 +1533,9 @@ final class AppModel {
                 return
             }
 
-            lyricsFetchTask?.cancel()
-            lyricsFetchTask = nil
+            lyricsCoordinator.cancelFetch()
             isFetchingLyrics = false
-            forcedCalibrationAfterLyricsFetchKey = nil
+            calibration.cancelLyricsRequest()
             tapSyncProject = project
             tapSyncTargetTrackKey = key
             tapSyncSelectedLineIndex = project.nextUnanchoredLineIndex()
@@ -2075,10 +1548,9 @@ final class AppModel {
                     project.nonEmptyLineIndices.count
                 )
 
-            if !project.anchors.isEmpty, let resolved = try? project.syncedSnapshot() {
+            if let resolved = lyricsCoordinator.autosave(project, for: track, source: source) {
                 replaceCurrentLyricsTimeline(with: resolved, for: track)
             }
-            enqueueTapSyncPersistence(project, for: track, source: source)
         } catch {
             clearTapSyncSession(status: tapSyncMessage(for: error))
         }
@@ -2118,7 +1590,8 @@ final class AppModel {
             )
             tapSyncStore.set(project)
             tapSyncProject = project
-            if let resolved = try? project.syncedSnapshot(), nowPlaying.availability == .ready {
+            if let resolved = lyricsCoordinator.autosave(project, for: nowPlaying.track, source: nowPlaying.source),
+               nowPlaying.availability == .ready {
                 replaceCurrentLyricsTimeline(with: resolved, for: nowPlaying.track)
             }
             tapSyncSelectedLineIndex = project.nextUnanchoredLineIndex(after: lineIndex)
@@ -2130,11 +1603,6 @@ final class AppModel {
             )
             tapSyncStatusText = progress
             lyricsTimelineOperationStatusText = progress
-            enqueueTapSyncPersistence(
-                project,
-                for: nowPlaying.track,
-                source: nowPlaying.source
-            )
         } catch {
             tapSyncStatusText = tapSyncMessage(for: error)
         }
@@ -2146,9 +1614,9 @@ final class AppModel {
         beginManualTimelineOperation()
         tapSyncStore.set(project)
         tapSyncProject = project
+        let resolved = lyricsCoordinator.autosave(project, for: nowPlaying.track, source: nowPlaying.source)
         if nowPlaying.availability == .ready {
-            let snapshot = (try? project.syncedSnapshot()) ?? project.baseLyrics
-            replaceCurrentLyricsTimeline(with: snapshot, for: nowPlaying.track)
+            replaceCurrentLyricsTimeline(with: resolved ?? project.baseLyrics, for: nowPlaying.track)
         }
         tapSyncSelectedLineIndex = project.nextUnanchoredLineIndex()
             ?? project.nonEmptyLineIndices.first
@@ -2160,11 +1628,6 @@ final class AppModel {
                 project.nonEmptyLineIndices.count
             )
         lyricsTimelineOperationStatusText = tapSyncStatusText
-        enqueueTapSyncPersistence(
-            project,
-            for: nowPlaying.track,
-            source: nowPlaying.source
-        )
     }
 
     func resetTapSyncProject() {
@@ -2181,7 +1644,7 @@ final class AppModel {
         replaceCurrentLyricsTimeline(with: project.baseLyrics, for: track)
         tapSyncStatusText = L10n.t("tap_sync.reset_done")
         lyricsTimelineOperationStatusText = tapSyncStatusText
-        enqueueTapSyncPersistence(project, for: track, source: source)
+        lyricsCoordinator.autosave(project, for: track, source: source)
     }
 
     func finishTapSync() {
@@ -2198,7 +1661,7 @@ final class AppModel {
             let snapshot = try project.syncedSnapshot()
             tapSyncStore.set(project)
             replaceCurrentLyricsTimeline(with: snapshot, for: track)
-            enqueueManualLyricsPersistence(snapshot, for: track, source: source)
+            lyricsCoordinator.persist(snapshot, for: track, source: source)
             let complete = project.anchors.count == project.nonEmptyLineIndices.count
             let message = complete
                 ? L10n.t("tap_sync.completed", project.anchors.count)
@@ -2306,16 +1769,85 @@ final class AppModel {
 
     // MARK: - Manual search
 
+    /// Snapshot the exact visible version before detaching its editable project.
+    /// Never replace useful history with a loading state or duplicate selection.
+    private func preserveLyricsVersion(replacingWith replacement: LyricsSnapshot?) -> Bool {
+        guard let identity = nowPlaying.trackIdentity else { return false }
+        let project = tapSyncStore.latest(for: nowPlaying.track, source: nowPlaying.source)
+        let snapshot: LyricsSnapshot
+        if let project, !project.anchors.isEmpty, let synced = try? project.syncedSnapshot() {
+            snapshot = synced
+        } else if [.synced, .plain, .instrumental].contains(lyrics.availability) {
+            snapshot = lyrics
+        } else if let project {
+            snapshot = project.baseLyrics
+        } else {
+            return true
+        }
+        if project == nil {
+            if let replacement, snapshot.hasSameLyrics(as: replacement)
+                || snapshot.hasSameLyrics(as: LyricsService.applyTimelineAlignment(replacement, track: nowPlaying.track)) {
+                return true
+            }
+            if replacement == nil && snapshot.selectionReason != .manuallySelected { return true }
+            // A second selection can arrive after the first detached the project
+            // but before its asynchronous pin reached the display. Keep the
+            // editable copy instead of replacing it with the same lyrics alone.
+            if let previous = store.lyricsHistory.previous(for: identity),
+               previous.project != nil, previous.snapshot.hasSameLyrics(as: snapshot) {
+                return true
+            }
+        }
+        let version = LyricsHistoryStore.Version(snapshot: snapshot, project: project)
+        guard store.lyricsHistory.save(version, for: identity) else {
+            lyricsTimelineOperationStatusText = L10n.t("search.backup_failed")
+            lyricsSearch.error = lyricsTimelineOperationStatusText
+            return false
+        }
+        if lyricsSearch.isActive { lyricsSearch.previousVersion = version }
+        return true
+    }
+
+    /// Restoring is a manual selection. Save the outgoing version first so the
+    /// same control can also undo an accidental restore.
+    @discardableResult
+    func restorePreviousLyrics() -> Bool {
+        guard let identity = nowPlaying.trackIdentity,
+              lyricsSearch.canApply(to: trackKey(nowPlaying)),
+              let version = store.lyricsHistory.previous(for: identity),
+              !isImportingLocalLRC, !isFetchingLyrics,
+              preserveLyricsVersion(replacingWith: version.snapshot)
+        else { return false }
+        let track = nowPlaying.track
+        let source = nowPlaying.source
+        beginManualTimelineOperation()
+        lyricsCoordinator.cancelFetch()
+        calibration.cancelLyricsRequest()
+        clearTapSyncSession()
+        if let project = version.project {
+            tapSyncStore.set(project.restored())
+        } else {
+            tapSyncStore.remove(for: track, source: source)
+        }
+        var restored = version.snapshot
+        restored.selectionReason = .manuallySelected
+        replaceCurrentLyricsTimeline(with: restored, for: track)
+        lyricsCoordinator.persist(restored, for: track, source: source)
+        lyricsTimelineOperationStatusText = L10n.t("search.restored")
+        return true
+    }
+
     func prepareLyricsSearch() {
         let ready = nowPlaying.availability == .ready
         lyricsSearch.prepare(
             for: ready ? nowPlaying.track : nil,
             trackKey: ready ? trackKey(nowPlaying) : nil
         )
+        lyricsSearch.previousVersion = nowPlaying.trackIdentity.flatMap { store.lyricsHistory.previous(for: $0) }
     }
 
     func runLyricsSearch() {
-        lyricsSearch.run(using: lyricsService)
+        lyricsSearch.run(using: lyricsCoordinator.service)
     }
 
     func stopLyricsSearch() {
@@ -2324,18 +1856,20 @@ final class AppModel {
 
     /// Explicitly removes a manual pin. Ordinary refreshes intentionally keep
     /// the user's selected lyrics.
-    func useAutomaticLyrics() {
-        guard nowPlaying.availability == .ready else { return }
+    @discardableResult
+    func useAutomaticLyrics() -> Bool {
+        guard nowPlaying.availability == .ready,
+              !lyricsSearch.isActive || lyricsSearch.canApply(to: trackKey(nowPlaying)),
+              preserveLyricsVersion(replacingWith: nil) else { return false }
         let track = nowPlaying.track
         let source = nowPlaying.source
         let expectedTrackKey = trackKey(nowPlaying)
-        let operationID = beginManualTimelineOperation()
+        let operationID = beginManualTimelineOperation(reloadAfterMutation: true)
         tapSyncStore.remove(for: track, source: nowPlaying.source)
         clearTapSyncSession()
-        lyricsFetchTask?.cancel()
-        lyricsFetchTask = nil
+        lyricsCoordinator.cancelFetch()
         isFetchingLyrics = false
-        let lyricsService = self.lyricsService
+        let lyricsService = self.lyricsCoordinator.service
         manualTimelineMutationQueue.enqueue { [weak self] in
             await lyricsService.removePinnedLyrics(for: track, source: source)
             guard let self else { return }
@@ -2343,8 +1877,9 @@ final class AppModel {
                   self.trackKey(self.nowPlaying) == expectedTrackKey,
                   self.manualTimelineRequestID == operationID
             else { return }
-            await self.tick(forceLyrics: true)
+            self.refreshAfterMutation(operationID)
         }
+        return true
     }
 
     @discardableResult
@@ -2358,12 +1893,12 @@ final class AppModel {
             )
             return false
         }
-        guard lyricsSearch.canApply(hit, to: currentTrackKey) else { return false }
+        guard lyricsSearch.canApply(hit, to: currentTrackKey),
+              preserveLyricsVersion(replacingWith: hit.snapshot) else { return false }
         // A same-track automatic fetch is validated only by track key. Cancel it
         // before pinning a manual result so it cannot arrive later and overwrite
         // the user's chosen timeline.
-        lyricsFetchTask?.cancel()
-        lyricsFetchTask = nil
+        lyricsCoordinator.cancelFetch()
         isFetchingLyrics = false
         pushOverlay()
         let track = nowPlaying.track
@@ -2372,7 +1907,7 @@ final class AppModel {
         let operationID = beginManualTimelineOperation()
         tapSyncStore.remove(for: track, source: nowPlaying.source)
         clearTapSyncSession()
-        let lyricsService = self.lyricsService
+        let lyricsService = self.lyricsCoordinator.service
         manualTimelineMutationQueue.enqueue { [weak self] in
             let applied = await lyricsService.apply(
                 hit: hit,
@@ -2383,29 +1918,12 @@ final class AppModel {
                   self.trackKey(self.nowPlaying) == expectedTrackKey,
                   self.manualTimelineRequestID == operationID
             else { return }
-            let offsetKey = TrackLyricOffsetStore.trackKey(for: track)
-            self.stopOffsetCalibrationIfActive()
-            self.calibrationRetryTask?.cancel()
-            self.clearCalibrationCaptureContext()
-            self.resetCalibrationEvidence()
-            self.calibrationSucceededKeys.remove(offsetKey)
+            self.calibration.lyricsSelected(applied, for: track)
             self.lyrics = applied
-            _ = self.reloadTrackAutoOffset(for: track)
-            self.currentTranslation = nil
-            self.lastTranslatedSource = nil
+            self.displays.translation.cancel()
             self.pushOverlay()
-            self.refreshTranslationIfNeeded()
             if applied.availability == .synced {
-                let key = self.trackKey(self.nowPlaying)
-                self.resetCalibrationEvidence(
-                    for: offsetKey
-                )
-                let result = self.maybeStartAutoCalibration(
-                    for: track,
-                    trackKey: key,
-                    force: false
-                )
-                self.presentCalibrationStartResult(result, requestedByUser: false)
+                self.calibration.startIfEnabled()
             }
         }
         return true
@@ -2421,12 +1939,7 @@ final class AppModel {
     func setLyricOffsetSeconds(_ value: Double) {
         let clamped = min(5, max(-5, value))
         guard abs(preferences.lyricOffsetSeconds - clamped) > 0.000_1 else { return }
-        // A microphone pass is centered on the offset that was active when it
-        // began. Do not persist a result across a user timeline change.
-        stopOffsetCalibrationIfActive()
-        calibrationRetryTask?.cancel()
-        clearCalibrationCaptureContext()
-        resetCalibrationEvidence()
+        calibration.cancelForTimingEdit()
         preferences.lyricOffsetSeconds = clamped
         persist()
         pushOverlay()
@@ -2442,178 +1955,36 @@ final class AppModel {
     }
 
     func setAutoCalibrateLyricOffset(_ value: Bool) {
-        guard preferences.autoCalibrateLyricOffset != value else { return }
-        preferences.autoCalibrateLyricOffset = value
-        persist()
-        if !value {
-            stopOffsetCalibrationIfActive()
-            calibrationRetryTask?.cancel()
-            clearCalibrationCaptureContext()
-            resetCalibrationEvidence()
-            offsetCalibrationStatusText = nil
-            islandSyncState = .none
-            pushOverlay()
-        } else if nowPlaying.availability == .ready {
-            let result = maybeStartAutoCalibration(
-                for: nowPlaying.track,
-                trackKey: trackKey(nowPlaying),
-                force: false
-            )
-            presentCalibrationStartResult(result, requestedByUser: false)
+        if preferences.autoCalibrateLyricOffset != value {
+            preferences.autoCalibrateLyricOffset = value
+            persist()
+        } else if value || !calibration.hasManualRequest {
+            return
+        }
+        if value {
+            calibration.startIfEnabled()
+        } else {
+            calibration.disable()
         }
     }
 
-    /// Force a new mic alignment for the current track.
     func recalibrateCurrentTrackOffset() {
-        guard nowPlaying.availability == .ready else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.need_playing")
-            return
-        }
-        let track = nowPlaying.track
         let key = trackKey(nowPlaying)
-        let offsetKey = TrackLyricOffsetStore.trackKey(for: track)
-        _ = reloadTrackAutoOffset(for: track)
-        // Keep the current working value until a new result is confirmed.
-        stopOffsetCalibrationIfActive()
-        calibrationSucceededKeys.remove(offsetKey)
-        calibrationRetryTask?.cancel()
-        clearCalibrationCaptureContext()
-        resetCalibrationEvidence(for: offsetKey, allowsRetryWhenDisabled: true)
-        guard track.isPlaying || playbackClock.isPlaying else {
-            presentCalibrationStartResult(.blocked(.paused), requestedByUser: true)
-            pushOverlay()
-            return
-        }
-        // Ensure we have synced lyrics first.
-        if lyrics.availability != .synced {
-            offsetCalibrationStatusText = L10n.t("offset_cal.waiting_lyrics")
-            islandSyncState = .waiting
-            forcedCalibrationAfterLyricsFetchKey = key
+        calibration.recalibrate(trackKey: key) { track in
             startLyricsFetch(for: track, trackKey: key, alsoArtwork: false)
-            pushOverlay()
-            return
         }
-        let result = maybeStartAutoCalibration(for: track, trackKey: key, force: true)
-        presentCalibrationStartResult(result, requestedByUser: true)
-        pushOverlay()
     }
 
     func clearCurrentTrackAutoOffset() {
-        guard nowPlaying.availability == .ready else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.need_playing")
-            return
-        }
-        let offsetKey = TrackLyricOffsetStore.trackKey(for: nowPlaying.track)
-        stopOffsetCalibrationIfActive()
-        calibrationRetryTask?.cancel()
-        clearCalibrationCaptureContext()
-        resetCalibrationEvidence(for: offsetKey)
-        trackOffsetStore.remove(forTrackKey: offsetKey)
-        calibrationSucceededKeys.remove(offsetKey)
-        applyCurrentTrackOffset(nil)
-        offsetCalibrationStatusText = L10n.t("offset_cal.cleared")
-        islandSyncState = .none
-        pushOverlay()
+        calibration.clearOffset()
     }
 
-    /// Manual per-track nudge when auto mic align is wrong or unavailable (headphones).
     func nudgeTrackAutoOffset(by seconds: Double) {
-        guard nowPlaying.availability == .ready else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.need_playing")
-            return
-        }
-        let offsetKey = TrackLyricOffsetStore.trackKey(for: nowPlaying.track)
-        guard let lyricsFingerprint = lyrics.timelineFingerprint(
-            duration: nowPlaying.track.duration
-        ) else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.skip_few_lines")
-            return
-        }
-        stopOffsetCalibrationIfActive()
-        calibrationRetryTask?.cancel()
-        clearCalibrationCaptureContext()
-        resetCalibrationEvidence(for: offsetKey)
-        let current = currentTrackAutoOffsetSeconds ?? 0
-        let next = min(6, max(-6, current + seconds))
-        let entry = TrackLyricOffsetEntry(
-            offsetSeconds: next,
-            confidence: 1,
-            source: "manual",
-            lyricsFingerprint: lyricsFingerprint
-        )
-        applyCurrentTrackOffset(entry)
-        calibrationSucceededKeys.insert(offsetKey)
-        trackOffsetStore.set(entry, forTrackKey: offsetKey)
-        offsetCalibrationStatusText = L10n.t(
-            "offset_cal.track_offset",
-            String(format: "%+.1f", next)
-        )
-        islandSyncState = .synced
-        pushOverlay()
+        calibration.nudgeOffset(by: seconds)
     }
 
-    /// One-tap: treat the **next** non-empty lyric line as starting right now.
-    /// Useful when auto mic align fails (headphones) — tap when the singer starts that phrase.
     func alignOffsetToNextLineNow() {
-        guard nowPlaying.availability == .ready else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.need_playing")
-            return
-        }
-        guard lyrics.availability == .synced || lyrics.availability == .plain else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.skip_few_lines")
-            return
-        }
-        let lines = lyrics.displayLines(duration: nowPlaying.track.duration)
-        guard !lines.isEmpty else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.skip_few_lines")
-            return
-        }
-        let pos = playbackClock.position()
-        let global = preferences.lyricOffsetSeconds
-        let activePos = pos + global + (currentTrackAutoOffsetSeconds ?? 0)
-        // Prefer the upcoming line; fall back to the active one.
-        let target: LyricLine? =
-            lines.first(where: {
-                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && $0.time > activePos + 0.05
-            })
-            ?? lines.last(where: {
-                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && $0.time <= activePos
-            })
-        guard let line = target else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.skip_few_lines")
-            return
-        }
-        // pos + global + trackOffset = line.time
-        let trackOffset = min(6, max(-6, line.time - pos - global))
-        let offsetKey = TrackLyricOffsetStore.trackKey(for: nowPlaying.track)
-        guard let lyricsFingerprint = lyrics.timelineFingerprint(
-            duration: nowPlaying.track.duration
-        ) else {
-            offsetCalibrationStatusText = L10n.t("offset_cal.skip_few_lines")
-            return
-        }
-        stopOffsetCalibrationIfActive()
-        calibrationRetryTask?.cancel()
-        clearCalibrationCaptureContext()
-        resetCalibrationEvidence(for: offsetKey)
-        let entry = TrackLyricOffsetEntry(
-            offsetSeconds: trackOffset,
-            confidence: 1,
-            source: "tap",
-            lyricsFingerprint: lyricsFingerprint
-        )
-        applyCurrentTrackOffset(entry)
-        calibrationSucceededKeys.insert(offsetKey)
-        trackOffsetStore.set(entry, forTrackKey: offsetKey)
-        offsetCalibrationStatusText = L10n.t(
-            "offset_cal.success",
-            String(format: "%+.1f", trackOffset),
-            100
-        )
-        islandSyncState = .synced
-        pushOverlay()
+        calibration.alignToNextLine()
     }
 
     func setHideInFullscreen(_ value: Bool) {
@@ -2650,7 +2021,9 @@ final class AppModel {
             liquidGlassOnNotch: preferences.appearance.liquidGlassOnNotch,
             liquidGlassOnFloating: preferences.appearance.liquidGlassOnFloating,
             glassVariant: preferences.appearance.glassVariant,
-            showTimingControls: preferences.appearance.showTimingControls
+            showTimingControls: preferences.appearance.showTimingControls,
+            theme: preferences.appearance.theme,
+            highlightsWords: preferences.appearance.highlightsWords
         )
         persist()
         applyOverlayPreferences()
@@ -2658,14 +2031,15 @@ final class AppModel {
     }
 
     private func applyOverlayPreferences() {
+        guard rendersOverlay else { return }
         overlay.apply(
             appearance: preferences.appearance,
             screenPlacement: preferences.screenPlacement,
             verticalOffset: preferences.verticalOffset,
             islandExtraWidth: preferences.islandExtraWidth,
-            hoverMode: preferences.overlayHoverMode
+            hoverMode: preferences.overlayHoverMode,
+            screenThemes: preferences.screenThemes
         )
-        overlay.setVisible(shouldPresentOverlay)
     }
 
     private func persist() {
@@ -2679,6 +2053,14 @@ final class AppModel {
             monitor.onToggleExpand = { [weak self] in self?.toggleExpand() }
             monitor.onLyricDelayPlus = { [weak self] in self?.nudgeLyricOffset(by: 0.5) }
             monitor.onLyricDelayMinus = { [weak self] in self?.nudgeLyricOffset(by: -0.5) }
+            monitor.onToggleDesktopLyrics = { [weak self] in
+                guard let self else { return }
+                self.setFloatingLyricsWindowVisible(!self.preferences.showsFloatingLyricsWindow)
+            }
+            monitor.onToggleDesktopLock = { [weak self] in
+                guard let self, self.preferences.showsFloatingLyricsWindow else { return }
+                self.setFloatingLyricsLocked(!self.preferences.floatingLyricsLocked)
+            }
             monitor.start(bindings: preferences.hotKeyBindings)
         } else {
             monitor.stop()
@@ -2686,11 +2068,13 @@ final class AppModel {
             monitor.onToggleExpand = nil
             monitor.onLyricDelayPlus = nil
             monitor.onLyricDelayMinus = nil
+            monitor.onToggleDesktopLyrics = nil
+            monitor.onToggleDesktopLock = nil
         }
         refreshLocalizedStatusTexts()
     }
 
-    private func refreshLaunchAtLoginStatus() {
+    func refreshLaunchAtLoginStatus() {
         switch LaunchAtLogin.status {
         case .enabled:
             launchAtLoginStatusText = L10n.t("login.on")
@@ -2716,25 +2100,4 @@ final class AppModel {
             return snap.availability.rawValue
         }
     }
-
-    private func statusMessage(for snap: NowPlayingSnapshot, lyrics: LyricsSnapshot) -> String? {
-        guard snap.availability == .ready else { return nil }
-
-        switch lyrics.availability {
-        case .synced:
-            return nil
-        case .plain:
-            // Plain lines are estimated onto a timeline and shown as normal lyrics.
-            return nil
-        case .instrumental:
-            return L10n.t("status.instrumental")
-        case .notFound:
-            return L10n.t("status.not_found")
-        case .error:
-            return L10n.t("status.fetch_failed")
-        case .skipped:
-            return nil
-        }
-    }
-
 }

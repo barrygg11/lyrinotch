@@ -4,9 +4,32 @@ import XCTest
 
 private final class UpdateMetadataURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var body = Data()
+    nonisolated(unsafe) static var redirectLocation: String?
+    nonisolated(unsafe) static var requestedURLs: [URL] = []
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        if let url = request.url {
+            Self.requestedURLs.append(url)
+        }
+        if let location = Self.redirectLocation,
+           let target = URL(string: location),
+           request.url != target
+        {
+            let redirect = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 302,
+                httpVersion: nil,
+                headerFields: ["Location": location]
+            )!
+            client?.urlProtocol(
+                self,
+                wasRedirectedTo: URLRequest(url: target),
+                redirectResponse: redirect
+            )
+            return
+        }
         let response = HTTPURLResponse(
             url: request.url!, statusCode: 200, httpVersion: nil,
             headerFields: ["Content-Type": "application/json"]
@@ -19,6 +42,36 @@ private final class UpdateMetadataURLProtocol: URLProtocol, @unchecked Sendable 
 }
 
 final class UpdateMetadataTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        UpdateMetadataURLProtocol.redirectLocation = nil
+        UpdateMetadataURLProtocol.requestedURLs = []
+    }
+
+    func testDefaultMetadataSessionIsEphemeralWithoutPersistentStorage() {
+        let session = UpdateChecker.defaultMetadataSession
+        XCTAssertFalse(session === URLSession.shared)
+        let config = session.configuration
+        XCTAssertNil(config.urlCache)
+        XCTAssertEqual(config.requestCachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertNil(config.httpCookieStorage)
+        XCTAssertFalse(config.httpShouldSetCookies)
+        XCTAssertEqual(config.httpCookieAcceptPolicy, .never)
+        XCTAssertNil(config.urlCredentialStorage)
+    }
+
+    func testRejectsMetadataRedirectToUntrustedHost() async {
+        UpdateMetadataURLProtocol.body = Data(#"{"tag_name":"v999.0.0"}"#.utf8)
+        UpdateMetadataURLProtocol.redirectLocation = "https://evil.example/releases/latest"
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+
+        guard case .failed = await UpdateChecker.checkForUpdates(session: session) else {
+            return XCTFail("Expected untrusted metadata redirect to fail")
+        }
+        XCTAssertEqual(UpdateMetadataURLProtocol.requestedURLs.count, 1)
+        XCTAssertEqual(UpdateMetadataURLProtocol.requestedURLs.first?.host, "api.github.com")
+    }
     func testUntrustedReleasePageFallsBackToCanonicalRepositoryPage() async throws {
         for page in ["file:///Applications/Calculator.app", "https://github.com.evil.test/releases/latest"] {
             let result = try await check(["tag_name": "v999.0.0", "html_url": page])

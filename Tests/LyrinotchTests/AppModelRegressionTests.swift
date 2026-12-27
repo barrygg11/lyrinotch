@@ -1,8 +1,107 @@
+import AppKit
 import XCTest
 @testable import Lyrinotch
 @testable import LyrinotchCore
 
 final class AppModelRegressionTests: XCTestCase {
+    @MainActor
+    func testHidingLastLyricsWindowCancelsTranslationAndShowingItResumes() async throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NSScreen.screens.isEmpty, "Requires an available screen for the desktop lyrics panel")
+        let store = PreferencesStore.ephemeral()
+        store.save(AppPreferences(isOverlayVisible: false, hideInFullscreen: false))
+        let gate = SuspensionGate()
+        var requested: [String] = []
+        var firstWasCancelled: Bool?
+        let model = AppModel(
+            store: store, lyricsService: LyricsService(pinnedLyricsStore: .ephemeral()),
+            trackOffsetStore: .ephemeral(), tapSyncStore: .ephemeral(),
+            translate: { line, _ in
+                requested.append(line)
+                if requested.count == 1 {
+                    await gate.suspend()
+                    firstWasCancelled = Task.isCancelled
+                    return "stale"
+                }
+                return "translated"
+            }
+        )
+        defer { model.stop() }
+        model.nowPlaying = readySnapshot(makeTrack(id: "translate", name: "Song", isPlaying: false, position: 0))
+        model.lyrics = LyricsSnapshot(availability: .synced, lines: [
+            LyricLine(time: 0, text: "first"), LyricLine(time: 5, text: "second")
+        ], source: "lrclib")
+
+        model.setShowTranslation(true)
+        await Task.yield()
+        XCTAssertTrue(requested.isEmpty)
+        model.setFloatingLyricsWindowVisible(true)
+        let started = await waitUntil { !requested.isEmpty }
+        guard started else { return XCTFail("The desktop panel should request a translation") }
+        await gate.waitUntilSuspended()
+        model.setFloatingLyricsWindowVisible(false)
+        await gate.resume()
+        let finished = await waitUntil { firstWasCancelled != nil }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(firstWasCancelled, true)
+        XCTAssertNil(model.currentTranslation)
+        XCTAssertEqual(requested, ["first"])
+
+        model.setFloatingLyricsWindowVisible(true)
+        let resumed = await waitUntil { requested.count == 3 }
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(requested, ["first", "first", "second"])
+        XCTAssertEqual(model.currentTranslation, "translated")
+    }
+
+    @MainActor
+    func testLocalTranslationOptInAndRevocationCoverNextLinePrefetch() async throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NSScreen.screens.isEmpty, "Requires an available screen for the desktop lyrics panel")
+        let store = PreferencesStore.ephemeral()
+        store.save(AppPreferences(isOverlayVisible: false, hideInFullscreen: false, showTranslation: true))
+        let gate = SuspensionGate()
+        var sent: [String] = []
+        var cancelled: Bool?
+        let model = AppModel(
+            store: store, lyricsService: LyricsService(pinnedLyricsStore: .ephemeral()),
+            trackOffsetStore: .ephemeral(), tapSyncStore: .ephemeral(),
+            translate: { line, _ in
+                sent.append(line)
+                if sent.count == 1 {
+                    await gate.suspend()
+                    cancelled = Task.isCancelled
+                }
+                return "translation"
+            }
+        )
+        defer { model.stop() }
+        model.nowPlaying = readySnapshot(makeTrack(id: "local", name: "Local", isPlaying: false, position: 0))
+        model.lyrics = try LocalLRCImporter().load(data: Data("[00:00]First\n[00:05]Next".utf8)).snapshot
+        model.setFloatingLyricsWindowVisible(true)
+        await Task.yield()
+        XCTAssertTrue(sent.isEmpty)
+        model.setAllowLocalLyricsTranslation(true)
+        guard await waitUntil({ !sent.isEmpty }) else { return XCTFail("Opt-in should allow translation") }
+        await gate.waitUntilSuspended()
+        model.setAllowLocalLyricsTranslation(false)
+        await gate.resume()
+        let finished = await waitUntil { cancelled != nil }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(cancelled, true)
+        XCTAssertNil(model.currentTranslation)
+        XCTAssertEqual(sent, ["First"])
+        model.setAllowLocalLyricsTranslation(true)
+        let prefetched = await waitUntil { sent.count == 3 }
+        XCTAssertTrue(prefetched)
+        XCTAssertEqual(sent, ["First", "First", "Next"])
+        model.setShowTranslation(false)
+        model.setShowTranslation(true)
+        await Task.yield()
+        XCTAssertFalse(store.load().allowLocalLyricsTranslation)
+        XCTAssertEqual(sent.count, 3)
+    }
+
     @MainActor
     func testTrackChangeDuringArtworkLoadStopsStaleLyricsSideEffects() async {
         let artworkGate = SuspensionGate()
@@ -871,7 +970,7 @@ final class AppModelRegressionTests: XCTestCase {
             lyricsSnapshotOverride: { _ in fetchedLyrics },
             nowPlayingSnapshotOverride: { snapshot },
             micCalibrationLikelyUsefulOverride: { false },
-            audioOutputRouteOverride: { .speakers },
+            calibrationEnvironment: { (.speakers, "speakers") },
             rendersOverlay: false
         )
         let key = trackKey(snapshot)
@@ -907,7 +1006,7 @@ final class AppModelRegressionTests: XCTestCase {
             lyricsSnapshotOverride: { _ in newLyrics },
             nowPlayingSnapshotOverride: { snapshot },
             micCalibrationLikelyUsefulOverride: { false },
-            audioOutputRouteOverride: { .speakers },
+            calibrationEnvironment: { (.speakers, "speakers") },
             rendersOverlay: false
         )
         let key = trackKey(snapshot)
@@ -945,7 +1044,7 @@ final class AppModelRegressionTests: XCTestCase {
             nowPlayingSnapshotOverride: { playingSnapshot },
             artworkImageOverride: { _, _ in nil },
             micCalibrationLikelyUsefulOverride: { false },
-            audioOutputRouteOverride: { .speakers },
+            calibrationEnvironment: { (.speakers, "speakers") },
             rendersOverlay: false
         )
         model.lastTrackKey = trackKey(pausedSnapshot)
@@ -995,7 +1094,7 @@ final class AppModelRegressionTests: XCTestCase {
                     routeChecks += 1
                     return false // Never proceed to the real microphone in this test.
                 },
-                audioOutputRouteOverride: { .speakers },
+                calibrationEnvironment: { (.speakers, "speakers") },
                 rendersOverlay: false
             )
             defer { model.stop() }
@@ -1125,10 +1224,119 @@ final class AppModelRegressionTests: XCTestCase {
         model.lastTrackKey = trackKey(snapshot)
 
         await model.tick()
+        await model.startArtworkFetch(for: snapshot)?.value
         await model.tick()
 
         let fetchCount = await counter.value()
         XCTAssertEqual(fetchCount, 1)
+    }
+
+    @MainActor
+    func testSlowArtworkDoesNotBlockPollsAndSameTrackRequestsAreCoalesced() async {
+        let gate = SuspensionGate()
+        let counter = AsyncCounter()
+        let firstSnapshot = readySnapshot(makeTrack(id: "slow-art", name: "Slow", isPlaying: true))
+        let newerSnapshot = readySnapshot(makeTrack(id: "slow-art", name: "Slow", isPlaying: true, position: 50))
+        let snapshots = SnapshotSequence([firstSnapshot, newerSnapshot])
+        let model = AppModel(
+            store: .ephemeral(),
+            nowPlayingSnapshotOverride: { await snapshots.next() },
+            artworkImageOverride: { _, _ in
+                await counter.increment()
+                await gate.suspend()
+                return NSImage(size: NSSize(width: 1, height: 1))
+            },
+            rendersOverlay: false
+        )
+        model.nowPlaying = firstSnapshot
+        model.lastTrackKey = trackKey(firstSnapshot)
+        var completedPolls = 0
+        let polls = Task {
+            await model.tick()
+            await model.tick()
+            completedPolls = 2
+        }
+        await gate.waitUntilSuspended()
+        let finished = await waitUntil { completedPolls == 2 }
+        XCTAssertTrue(finished, "Player polls must finish before the artwork request does")
+        XCTAssertEqual(model.nowPlaying.track.position, 50)
+        let count = await counter.value()
+        XCTAssertEqual(count, 1)
+        let artwork = model.startArtworkFetch(for: newerSnapshot)
+        await gate.resume()
+        await polls.value
+        await artwork?.value
+        XCTAssertNotNil(model.appearancePreviewArtwork)
+        model.stop()
+    }
+
+    @MainActor
+    func testTrackChangeCancelsOldArtworkWithoutOverwritingNewImage() async {
+        let gate = SuspensionGate()
+        let oldTrack = makeTrack(id: "old-art", name: "Old", isPlaying: true)
+        let newTrack = makeTrack(id: "new-art", name: "New", isPlaying: true)
+        let newSnapshot = readySnapshot(newTrack)
+        let oldImage = NSImage(size: NSSize(width: 1, height: 1))
+        let newImage = NSImage(size: NSSize(width: 2, height: 2))
+        let model = AppModel(
+            store: .ephemeral(),
+            lyricsSnapshotOverride: { _ in .skipped },
+            nowPlayingSnapshotOverride: { newSnapshot },
+            artworkImageOverride: { track, _ in
+                if track.id == oldTrack.id {
+                    await gate.suspend()
+                    return oldImage
+                }
+                return newImage
+            },
+            micCalibrationLikelyUsefulOverride: { false },
+            rendersOverlay: false
+        )
+        let oldSnapshot = readySnapshot(oldTrack)
+        model.nowPlaying = oldSnapshot
+        model.lastTrackKey = trackKey(oldSnapshot)
+        let oldTask = model.startArtworkFetch(for: oldSnapshot)
+        await gate.waitUntilSuspended()
+        await model.tick()
+        await model.startArtworkFetch(for: newSnapshot)?.value
+        XCTAssertTrue(model.appearancePreviewArtwork === newImage)
+        await gate.resume()
+        await oldTask?.value
+        XCTAssertTrue(model.appearancePreviewArtwork === newImage)
+        model.stop()
+    }
+
+    @MainActor
+    func testCancelledArtworkCannotOverwriteReplacementForSameTrack() async {
+        let gate = SuspensionGate()
+        let oldImage = NSImage(size: NSSize(width: 1, height: 1))
+        let newImage = NSImage(size: NSSize(width: 2, height: 2))
+        let snapshot = readySnapshot(makeTrack(id: "same-track", name: "Same", isPlaying: true))
+        var calls = 0
+        let model = AppModel(
+            store: .ephemeral(),
+            artworkImageOverride: { _, _ in
+                calls += 1
+                if calls == 1 {
+                    await gate.suspend()
+                    return oldImage
+                }
+                return newImage
+            },
+            rendersOverlay: false
+        )
+        model.nowPlaying = snapshot
+        model.lastTrackKey = trackKey(snapshot)
+        let oldTask = model.startArtworkFetch(for: snapshot)
+        await gate.waitUntilSuspended()
+        model.stop()
+        await model.startArtworkFetch(for: snapshot)?.value
+        XCTAssertTrue(model.appearancePreviewArtwork === newImage)
+        await gate.resume()
+        await oldTask?.value
+        XCTAssertTrue(model.appearancePreviewArtwork === newImage)
+        XCTAssertEqual(calls, 2)
+        model.stop()
     }
 
     private func makeTrack(

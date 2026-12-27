@@ -85,15 +85,18 @@ private struct StubFetcher: LyricsFetching {
 /// observes cancellation in the same place a network fetch would.
 private actor GatedLyricsFetcher: LyricsFetching {
     private var startedIDs = Set<String>()
+    private var releasedIDs = Set<String>()
+    private(set) var calls = 0
     private var continuations: [String: CheckedContinuation<Void, Never>] = [:]
 
     func fetch(for track: Track) async throws -> LyricsSnapshot {
         let id = track.id ?? track.name
+        calls += 1
         startedIDs.insert(id)
         try Task.checkCancellation()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                if Task.isCancelled {
+                if Task.isCancelled || releasedIDs.contains(id) {
                     continuation.resume()
                 } else {
                     continuations[id] = continuation
@@ -117,6 +120,7 @@ private actor GatedLyricsFetcher: LyricsFetching {
     }
 
     func resume(_ id: String) {
+        releasedIDs.insert(id)
         continuations.removeValue(forKey: id)?.resume()
     }
 }
@@ -246,6 +250,75 @@ final class LyricsServiceTests: XCTestCase {
         XCTAssertEqual(fetcher.calls, 2)
     }
 
+    func testSwitchingPlayersAndGoingIdleKeepIndependentEntriesUntilPreferenceChange() async {
+        let fetcher = StubFetcher(result: .success(LyricsSnapshot(availability: .notFound)))
+        let service = LyricsService(fetcher: fetcher, pinnedLyricsStore: .ephemeral())
+        let track = makeTrack()
+        await service.setPlayerSource(.spotify)
+        _ = await service.snapshot(for: track)
+        await service.setPlayerSource(nil)
+        await service.setPlayerSource(.appleMusic)
+        _ = await service.snapshot(for: track)
+        await service.setPlayerSource(.spotify)
+        _ = await service.snapshot(for: track)
+        XCTAssertEqual(fetcher.calls, 2)
+
+        await service.setPreference(.smartAutomatic)
+        _ = await service.snapshot(for: track)
+        await service.setPlayerSource(.appleMusic)
+        _ = await service.snapshot(for: track)
+        XCTAssertEqual(fetcher.calls, 4)
+    }
+
+    func testLateResponseCannotRepopulateRefreshedTrack() async {
+        let provider = LateProvider()
+        let service = LyricsService(fetcher: provider, pinnedLyricsStore: .ephemeral())
+        let track = makeTrack()
+        let old = Task { await service.snapshot(for: track) }
+        await provider.waitForFirstRequest()
+        await service.clearCache(for: track)
+        let replacement = await service.snapshot(for: track)
+        XCTAssertEqual(replacement.plainLines, ["new"])
+        await provider.release()
+        _ = await old.value
+        let cached = await service.snapshot(for: track)
+        XCTAssertEqual(cached.plainLines, ["new"])
+        let calls = await provider.calls
+        XCTAssertEqual(calls, 2)
+    }
+
+    func testRefreshingOneSongPreservesOtherProvidersInFlight() async {
+        let fetcher = GatedLyricsFetcher()
+        let service = LyricsService(fetcher: fetcher, pinnedLyricsStore: .ephemeral())
+        let first = makeTrack(id: "refresh")
+        let second = makeTrack(id: "other")
+        let suspended = Task { await service.snapshot(for: second) }
+        await fetcher.waitUntilStarted("other")
+        await service.clearCache(for: first)
+        await fetcher.resume("other")
+        let result = await suspended.value
+        XCTAssertEqual(result.availability, .synced)
+        _ = await service.snapshot(for: second)
+        let calls = await fetcher.calls
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testEvictedPinCannotResurfaceFromProviderCache() async {
+        let suite = "pin-eviction-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pins = PinnedLyricsStore(defaults: defaults, maximumEntries: 1)
+        let fetcher = StubFetcher(result: .success(LyricsSnapshot(availability: .notFound)))
+        let service = LyricsService(fetcher: fetcher, pinnedLyricsStore: pins)
+        let pin = LyricsSnapshot(availability: .plain, plainLines: ["edited"])
+        let track = makeTrack(id: "old")
+        await service.apply(manualSnapshot: pin, to: track)
+        await service.apply(manualSnapshot: pin, to: makeTrack(id: "new"))
+        let result = await service.snapshot(for: track)
+        XCTAssertEqual(result.availability, .notFound)
+        XCTAssertEqual(fetcher.calls, 1)
+    }
+
     func testSuccessfulCacheUsesLRUEvictionBound() async {
         let fetcher = StubFetcher(
             result: .success(
@@ -281,6 +354,45 @@ final class LyricsServiceTests: XCTestCase {
         XCTAssertEqual(fetcher.calls, 0)
     }
 
+    func testPinnedImportWithoutArtistSurvivesRelaunchAndStaysPlayerScoped() async throws {
+        let pins = PinnedLyricsStore.ephemeral()
+        let fetcher = StubFetcher(result: .success(.skipped))
+        let service = LyricsService(fetcher: fetcher, pinnedLyricsStore: pins)
+        var track = makeTrack(id: "local-recording")
+        track.artist = "  "
+        let imported = try LocalLRCImporter().load(data: Data("[00:01]Local".utf8))
+        let applied = await service.apply(importedLRC: imported, to: track, source: .appleMusic)
+
+        let reopened = LyricsService(fetcher: fetcher, pinnedLyricsStore: pins)
+        await reopened.setPlayerSource(.spotify)
+        let otherPlayer = await reopened.snapshot(for: track)
+        XCTAssertEqual(otherPlayer, .skipped)
+        track.source = .appleMusic
+        let restored = await reopened.snapshot(for: track)
+        XCTAssertEqual(restored, applied)
+        await reopened.removePinnedLyrics(for: track)
+        let unpinned = await reopened.snapshot(for: track)
+        XCTAssertEqual(unpinned, .skipped)
+        XCTAssertEqual(fetcher.calls, 0)
+    }
+
+    func testTitleOnlyTrackCanReadPinButEmptySampleCannot() async {
+        let pins = PinnedLyricsStore.ephemeral()
+        let fetcher = StubFetcher(result: .success(.skipped))
+        let service = LyricsService(fetcher: fetcher, pinnedLyricsStore: pins)
+        var track = Track.empty
+        track.name = "Local Recording"
+        let selected = LyricsSnapshot(availability: .plain, plainLines: ["Selected"])
+        pins.set(selected, for: track)
+        pins.set(selected, for: .empty)
+
+        let restored = await service.snapshot(for: track)
+        let empty = await service.snapshot(for: .empty)
+        XCTAssertEqual(restored, selected)
+        XCTAssertEqual(empty, .skipped)
+        XCTAssertEqual(fetcher.calls, 0)
+    }
+
     func testMapsFetcherError() async {
         let fetcher = StubFetcher(result: .failure(LRCLIBError.httpStatus(500)))
         let service = LyricsService(fetcher: fetcher)
@@ -312,6 +424,21 @@ final class LyricsServiceTests: XCTestCase {
 
         XCTAssertEqual(snapshots.map(\.availability), [.notFound, .notFound])
         XCTAssertEqual(fetcher.calls, 1)
+    }
+
+    func testClearWhileFetchingDoesNotCacheTheOldResponse() async {
+        let fetcher = GatedLyricsFetcher()
+        let service = LyricsService(fetcher: fetcher, pinnedLyricsStore: .ephemeral())
+        let track = makeTrack(id: "cache-cleared")
+        let first = Task { await service.snapshot(for: track) }
+        await fetcher.waitUntilStarted("cache-cleared")
+        await service.clearCachedResults()
+        await fetcher.resume("cache-cleared")
+        let result = await first.value
+        XCTAssertEqual(result.lines.first?.text, "provider-cache-cleared")
+        _ = await service.snapshot(for: track)
+        let calls = await fetcher.calls
+        XCTAssertEqual(calls, 2)
     }
 
     func testManualSelectionForOneTrackDoesNotCancelAnotherTracksFetch() async {
@@ -388,17 +515,22 @@ final class LyricsServiceTests: XCTestCase {
             sourceLabel: "Test",
             snapshot: LyricsSnapshot(
                 availability: .synced,
-                lines: [LyricLine(time: 1, text: "coalesced-winner")],
+                lines: [
+                    LyricLine(time: 1, text: "coalesced-winner"),
+                    LyricLine(time: 60, text: "middle"),
+                    LyricLine(time: 320, text: "last")
+                ],
                 source: "test"
             )
         )
-        _ = await service.apply(hit: hit, to: track)
+        let applied = await service.apply(hit: hit, to: track)
         await fetcher.resume("coalesced-manual")
         let first = await firstWaiter.value
         let second = await secondWaiter.value
 
-        XCTAssertEqual(first.lines.first?.text, "coalesced-winner")
-        XCTAssertEqual(second.lines.first?.text, "coalesced-winner")
+        XCTAssertEqual(applied.lines.last?.time ?? 0, 208, accuracy: 0.001)
+        XCTAssertEqual(first, applied)
+        XCTAssertEqual(second, applied)
     }
 
     func testCanceledManualApplyDoesNotCreatePersistentPin() async {
@@ -564,6 +696,30 @@ final class LyricsServiceTests: XCTestCase {
         XCTAssertEqual(applied.selectionReason, .manuallySelected)
     }
 
+    func testClampedImportKeepsExactTimingAcrossReloadAndVersionRestore() async throws {
+        let track = makeTrack(id: "clamped-import")
+        let pins = PinnedLyricsStore.ephemeral()
+        let fetcher = StubFetcher(result: .success(.skipped))
+        let service = LyricsService(fetcher: fetcher, pinnedLyricsStore: pins)
+        let imported = try LocalLRCImporter().load(
+            data: Data("[00:01]First<00:02> word\n[01:00]Middle\n[05:20]Last".utf8)
+        )
+        // The 0.65 minimum scale leaves the final timestamp beyond the track.
+        // A second alignment would change it from 208 to 172.8 seconds.
+        let applied = await service.apply(importedLRC: imported, to: track)
+        XCTAssertEqual(applied.lines.last?.time ?? 0, 208, accuracy: 0.001)
+        XCTAssertEqual(applied.lines.first?.wordTimings.last?.time ?? 0, 1.3, accuracy: 0.001)
+        let reopened = LyricsService(fetcher: fetcher, pinnedLyricsStore: pins)
+        let reloaded = await reopened.snapshot(for: track)
+        XCTAssertEqual(reloaded, applied)
+
+        await reopened.removePinnedLyrics(for: track)
+        let restored = await reopened.apply(manualSnapshot: applied, to: track)
+        XCTAssertEqual(restored, applied)
+        XCTAssertEqual(pins.snapshot(for: track), applied)
+        XCTAssertEqual(fetcher.calls, 0)
+    }
+
     func testManualSelectionPersistsUntilRemoved() async {
         let pinnedStore = PinnedLyricsStore.ephemeral()
         let track = makeTrack()
@@ -673,5 +829,33 @@ private final class TestClock: @unchecked Sendable {
 
     func advance(by interval: TimeInterval) {
         lock.withLock { value = value.addingTimeInterval(interval) }
+    }
+}
+
+/// Simulates a provider that completes even after its request is cancelled.
+private actor LateProvider: LyricsFetching {
+    private(set) var calls = 0
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var started: CheckedContinuation<Void, Never>?
+
+    func waitForFirstRequest() async {
+        if calls == 0 {
+            await withCheckedContinuation { started = $0 }
+        }
+    }
+
+    func fetch(for track: Track) async throws -> LyricsSnapshot {
+        calls += 1
+        let first = calls == 1
+        if first {
+            started?.resume()
+            await withCheckedContinuation { waiting = $0 }
+        }
+        return LyricsSnapshot(availability: .plain, plainLines: [first ? "old" : "new"])
+    }
+
+    func release() {
+        waiting?.resume()
+        waiting = nil
     }
 }

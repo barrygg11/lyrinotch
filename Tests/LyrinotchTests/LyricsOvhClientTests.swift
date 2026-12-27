@@ -23,6 +23,7 @@ private final class LyricsOvhRequestStore: @unchecked Sendable {
     }
 
     var lastURL: URL? { lock.withLock { requests.last?.url } }
+    var requestCount: Int { lock.withLock { requests.count } }
 }
 
 private final class LyricsOvhURLProtocol: URLProtocol, @unchecked Sendable {
@@ -123,6 +124,31 @@ final class LyricsOvhClientTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
+    }
+
+    func testSkipsDotSegmentsWithoutMakingPathTraversalRequests() async throws {
+        LyricsOvhURLProtocol.store.configure(
+            status: 200,
+            data: Data(#"{"lyrics":"should not fetch"}"#.utf8)
+        )
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let client = LyricsOvhClient(session: session)
+
+        for (artist, title) in [("..", "Song"), (".", "Song"), ("Artist", ".."), ("Artist", ".")] {
+            let track = Track(
+                id: "dot-\(artist)-\(title)",
+                name: title,
+                artist: artist,
+                album: nil,
+                duration: 180,
+                position: 0,
+                isPlaying: true
+            )
+            let snapshot = try await client.fetch(for: track)
+            XCTAssertEqual(snapshot.availability, .notFound)
+        }
+        XCTAssertEqual(LyricsOvhURLProtocol.store.requestCount, 0)
     }
 
     private func makeSession() -> URLSession {

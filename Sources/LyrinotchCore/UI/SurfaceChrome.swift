@@ -1,7 +1,7 @@
 #if canImport(SwiftUI)
 import SwiftUI
 
-/// Classic solid black or Liquid Glass for the current presentation surface.
+/// Opaque Ribbon surface or Liquid Glass with a readability scrim.
 struct SurfaceChrome<S: Shape>: ViewModifier {
     var shape: S
     var appearance: OverlayAppearance
@@ -22,7 +22,7 @@ struct SurfaceChrome<S: Shape>: ViewModifier {
                         .opacity(useLiquidGlass ? 1 : 0)
                     shape.fill(glassTint)
                         .opacity(useLiquidGlass ? 1 : 0)
-                    shape.fill(Color.black.opacity(0.92 + appearance.opacity * 0.08))
+                    shape.fill(appearance.theme.background.opacity(appearance.opacity))
                         .opacity(useLiquidGlass ? 0 : 1)
                 }
             }
@@ -33,14 +33,14 @@ struct SurfaceChrome<S: Shape>: ViewModifier {
             .overlay(alignment: .top) {
                 if solidTopHeight > 0 {
                     Rectangle()
-                        .fill(Color.black)
+                        .fill(OverlayPalette.camera)
                         .frame(height: solidTopHeight + (useLiquidGlass ? 1 : 2))
                         .frame(maxWidth: .infinity, alignment: .top)
                         .allowsHitTesting(false)
                 }
             }
             .shadow(
-                color: Color.black.opacity(useLiquidGlass ? (variant == .tinted ? 0.28 : 0.18) : 0.35),
+                color: OverlayPalette.camera.opacity(useLiquidGlass ? (variant == .tinted ? 0.28 : 0.18) : 0.35),
                 radius: useLiquidGlass ? 12 : 8,
                 y: useLiquidGlass ? 4 : 3
             )
@@ -51,12 +51,12 @@ struct SurfaceChrome<S: Shape>: ViewModifier {
     private var glassTint: LinearGradient {
         LinearGradient(
             colors: [
-                Color.white.opacity(variant == .clear ? 0.18 : 0.10),
-                Color.white.opacity(0.02),
-                Color.black.opacity(
+                appearance.theme.foreground.opacity(variant == .clear ? 0.18 : 0.10),
+                appearance.theme == .classic ? OverlayPalette.ink.opacity(0.02) : appearance.theme.background.opacity(0.52),
+                appearance.theme.desktopBackground.opacity(
                     variant == .tinted
-                        ? 0.22 + intensity * 0.35
-                        : 0.12 + intensity * 0.15
+                        ? 0.55 + intensity * 0.32
+                        : 0.50 + intensity * 0.24
                 )
             ],
             startPoint: .topLeading,
@@ -68,15 +68,15 @@ struct SurfaceChrome<S: Shape>: ViewModifier {
         if useLiquidGlass {
             return LinearGradient(
                 colors: [
-                    Color.white.opacity(variant == .clear ? 0.4 : 0.28),
-                    Color.white.opacity(0.06)
+                    OverlayPalette.ink.opacity(variant == .clear ? 0.4 : 0.28),
+                    OverlayPalette.ink.opacity(0.06)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
         }
         return LinearGradient(
-            colors: [Color.white.opacity(0.08), Color.white.opacity(0.08)],
+            colors: [appearance.theme.foreground.opacity(0.08), appearance.theme.foreground.opacity(0.08)],
             startPoint: .top,
             endPoint: .bottom
         )

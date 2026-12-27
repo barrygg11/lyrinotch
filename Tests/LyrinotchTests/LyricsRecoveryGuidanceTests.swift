@@ -21,7 +21,7 @@ final class LyricsRecoveryGuidanceTests: XCTestCase {
     }
 
     func testMissingOrFailedLyricsOfferSearchRetryAndImport() {
-        for availability: LyricsAvailability in [.notFound, .error, .skipped] {
+        for availability: LyricsAvailability in [.notFound, .skipped] {
             let guidance = LyricsRecoveryGuidance(
                 playerAvailability: .ready, isLoading: false,
                 lyricsAvailability: availability, canStartTapSync: false
@@ -29,6 +29,14 @@ final class LyricsRecoveryGuidanceTests: XCTestCase {
             XCTAssertEqual(guidance.actions, [.search, .retry, .importLRC])
             XCTAssertTrue(guidance.allowsAdvancedTools)
         }
+    }
+
+    func testFailedLookupOffersRetryFirst() {
+        let guidance = LyricsRecoveryGuidance(
+            playerAvailability: .ready, isLoading: false,
+            lyricsAvailability: .error, canStartTapSync: false
+        )
+        XCTAssertEqual(guidance.actions, [.retry, .search, .importLRC])
     }
 
     func testPlainLyricsOfferTapSyncOnlyWhenItCanStart() {

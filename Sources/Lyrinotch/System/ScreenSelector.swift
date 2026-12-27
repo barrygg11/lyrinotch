@@ -94,6 +94,28 @@ enum ScreenSelector {
 }
 
 extension NSScreen {
+    // The expanded view can render 20 times a second. Resolve the display UUID
+    // once per live NSScreen, letting the entry expire when AppKit replaces it.
+    @MainActor private static let themeIDs = NSMapTable<NSScreen, NSString>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory
+    )
+
+    /// Unlike the numeric display ID, the UUID normally survives a cable swap or restart.
+    @MainActor var lyrinotchThemeID: String {
+        if let cached = NSScreen.themeIDs.object(forKey: self) { return cached as String }
+        let id = lyrinotchDisplayID
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else {
+            return "display-\(id)"
+        }
+        let result = CFUUIDCreateString(nil, uuid) as String
+        NSScreen.themeIDs.setObject(result as NSString, forKey: self)
+        return result
+    }
+
+    @MainActor func lyricsTheme(in overrides: [String: LyricsTheme], fallback: LyricsTheme) -> LyricsTheme {
+        overrides.isEmpty ? fallback : (overrides[lyrinotchThemeID] ?? fallback)
+    }
+
     /// `CGDirectDisplayID` for persistence / picker tags.
     var lyrinotchDisplayID: UInt32 {
         guard let number = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {

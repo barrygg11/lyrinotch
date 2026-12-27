@@ -6,22 +6,41 @@ import ImageIO
 /// Loads album artwork for the current track (Spotify URL or Music.app raw data).
 public actor ArtworkService {
     private let executor: any AppleScriptExecuting
-    private let session: URLSession
+    nonisolated let session: URLSession
     private let maximumArtworkBytes: Int
     private let maximumArtworkPixels: Int
-    private var cache: [TrackIdentity: Data] = [:]
-    private var lastIdentity: TrackIdentity?
+    private struct CacheEntry {
+        var data: Data
+        var accessOrdinal: UInt64
+    }
+
+    private struct PendingRequest {
+        var id: UUID
+        var task: Task<Data?, Never>
+    }
+
+    private let maximumCacheEntries: Int
+    private let maximumCacheBytes: Int
+    private var cache: [TrackIdentity: CacheEntry] = [:]
+    private var cachedBytes = 0
+    private var accessOrdinal: UInt64 = 0
+    private var cacheGeneration = UUID()
+    private var inFlight: [TrackIdentity: PendingRequest] = [:]
 
     public init(
         executor: any AppleScriptExecuting = ProcessAppleScriptExecutor(),
-        session: URLSession = .shared,
+        session: URLSession = MediaNetworking.session,
         maximumArtworkBytes: Int = 5_000_000,
-        maximumArtworkPixels: Int = 32_000_000
+        maximumArtworkPixels: Int = 32_000_000,
+        maximumCacheEntries: Int = 24,
+        maximumCacheBytes: Int = 24_000_000
     ) {
         self.executor = executor
         self.session = session
         self.maximumArtworkBytes = max(1, maximumArtworkBytes)
         self.maximumArtworkPixels = max(1, maximumArtworkPixels)
+        self.maximumCacheEntries = max(1, maximumCacheEntries)
+        self.maximumCacheBytes = max(0, maximumCacheBytes)
     }
 
     /// Returns artwork for `track` / `source`, using an in-memory cache per track id.
@@ -32,32 +51,81 @@ public actor ArtworkService {
     }
 
     private func imageData(for track: Track, source: MusicPlayerSource?) async -> Data? {
+        guard !Task.isCancelled else { return nil }
         guard let resolvedSource = track.source ?? source, !track.name.isEmpty else { return nil }
         let identity = TrackIdentity(track: track, source: resolvedSource)
-        if let cached = cache[identity] { return cached }
-
-        let data: Data?
-        switch resolvedSource {
-        case .spotify:
-            data = await fetchSpotifyArtwork()
-        case .appleMusic:
-            data = await fetchMusicArtwork()
+        if var cached = cache[identity] {
+            accessOrdinal &+= 1
+            cached.accessOrdinal = accessOrdinal
+            cache[identity] = cached
+            return cached.data
         }
 
-        if let data {
-            cache[identity] = data
-            // Keep cache small.
-            if cache.count > 24, let lastIdentity, lastIdentity != identity {
-                cache.removeValue(forKey: lastIdentity)
+        let generation = cacheGeneration
+        if let pending = inFlight[identity] {
+            let data = await pending.task.value
+            return generation == cacheGeneration && !Task.isCancelled ? data : nil
+        }
+
+        let requestID = UUID()
+        let task = Task {
+            switch resolvedSource {
+            case .spotify: return await self.fetchSpotifyArtwork()
+            case .appleMusic: return await self.fetchMusicArtwork()
             }
-            lastIdentity = identity
         }
-        return data
+        inFlight[identity] = PendingRequest(id: requestID, task: task)
+        let data = await task.value
+        // A cleared cache must not be repopulated by an older download, nor may
+        // its completion remove a replacement request for the same track.
+        guard generation == cacheGeneration else { return nil }
+        if inFlight[identity]?.id == requestID {
+            inFlight[identity] = nil
+        }
+        if let data, !task.isCancelled {
+            cache(data, for: identity)
+        }
+        return Task.isCancelled ? nil : data
+    }
+
+    private func cache(_ data: Data, for identity: TrackIdentity) {
+        guard data.count <= maximumCacheBytes else { return }
+        while cache.count >= maximumCacheEntries || cachedBytes > maximumCacheBytes - data.count {
+            guard let oldest = cache.min(by: { $0.value.accessOrdinal < $1.value.accessOrdinal }) else { break }
+            cachedBytes -= oldest.value.data.count
+            cache.removeValue(forKey: oldest.key)
+        }
+        accessOrdinal &+= 1
+        cache[identity] = CacheEntry(data: data, accessOrdinal: accessOrdinal)
+        cachedBytes += data.count
     }
 
     public func clearCache() {
+        cacheGeneration = UUID()
+        for request in inFlight.values { request.task.cancel() }
+        inFlight.removeAll()
         cache.removeAll()
-        lastIdentity = nil
+        cachedBytes = 0
+    }
+
+    /// Spotify artwork URLs are restricted to HTTPS on Spotify's image CDNs
+    /// so untrusted player metadata or redirects cannot probe arbitrary hosts.
+    public static func isTrustedSpotifyArtworkURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              components.port == nil || components.port == 443,
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              !host.hasPrefix("."),
+              !host.hasSuffix("."),
+              !host.contains("..")
+        else { return false }
+        let allowedDomains = ["scdn.co", "spotifycdn.com"]
+        return allowedDomains.contains { domain in
+            host == domain || host.hasSuffix(".\(domain)")
+        }
     }
 
     private func fetchSpotifyArtwork() async -> Data? {
@@ -66,15 +134,17 @@ public actor ArtworkService {
             let urlString = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !urlString.isEmpty,
                   let url = URL(string: urlString),
-                  url.scheme?.lowercased() == "https"
+                  Self.isTrustedSpotifyArtworkURL(url)
             else { return nil }
             let loaded = try await BoundedResponseLoader.data(
                 for: URLRequest(url: url),
                 in: session,
-                maximumBytes: maximumArtworkBytes
+                maximumBytes: maximumArtworkBytes,
+                allowRedirect: { Self.isTrustedSpotifyArtworkURL($0) }
             )
             let http = loaded.response
-            guard http.url?.scheme?.lowercased() == "https",
+            guard let finalURL = http.url,
+                  Self.isTrustedSpotifyArtworkURL(finalURL),
                   (200..<300).contains(http.statusCode),
                   http.mimeType?.lowercased().hasPrefix("image/") == true,
                   http.expectedContentLength <= 0

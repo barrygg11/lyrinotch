@@ -59,6 +59,30 @@ final class NotchOverlayControllerLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testTranslationEnabledKeepsPanelFrameStableAsTextChanges() throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NSScreen.screens.isEmpty, "Requires an active macOS display")
+        let existing = Set(NSApp.windows.map(ObjectIdentifier.init))
+        let controller = NotchOverlayController()
+        defer { controller.shutdown() }
+        controller.apply(appearance: OverlayAppearance(fontSize: 24, showAdjacentLines: true),
+                         screenPlacement: .mainDisplay, verticalOffset: 0)
+        controller.update(track: .empty, lines: [], position: 0, lyricsAvailability: .synced,
+                          statusMessage: nil, islandMode: .expanded, reservesTranslationSpace: true)
+        controller.setVisible(true)
+        let panel = try XCTUnwrap(NSApp.windows.first { $0 is NotchPanel && !existing.contains(ObjectIdentifier($0)) })
+        panel.orderOut(nil)
+        let initialFrame = panel.frame
+
+        for translation: String? in ["Translated lyric", nil] {
+            controller.update(track: .empty, lines: [], position: 1, lyricsAvailability: .synced,
+                              statusMessage: nil, islandMode: .expanded, translationText: translation,
+                              reservesTranslationSpace: true)
+            XCTAssertEqual(panel.frame, initialFrame)
+        }
+    }
+
+    @MainActor
     func testTranslationArrivalAndRemovalResizePanelKeepingTopEdge() throws {
         _ = NSApplication.shared
         let screen = try XCTUnwrap(NSScreen.screens.first)

@@ -18,6 +18,12 @@ extension AppModel {
         return "\(source.displayName) · \(status)"
     }
 
+    var menuBarPlaybackStatus: String {
+        let status = L10n.t(nowPlaying.track.isPlaying ? "playback.playing" : "playback.paused")
+        guard let source = nowPlaying.source else { return status }
+        return L10n.t("menu.playback_source", source.displayName, status)
+    }
+
     var menuTrackTitle: String {
         switch nowPlaying.availability {
         case .ready:
@@ -35,27 +41,33 @@ extension AppModel {
     }
 
     var menuLyricsLabel: String {
-        let status: String
-        switch lyrics.availability {
-        case .synced: status = L10n.t("lyrics.synced", lyrics.lines.count)
-        case .plain: status = L10n.t("lyrics.plain", lyrics.plainLines.count)
-        case .instrumental: status = L10n.t("lyrics.instrumental")
-        case .notFound: status = L10n.t("lyrics.not_found")
-        case .error: status = L10n.t("lyrics.error", lyrics.detail ?? "")
-        case .skipped: status = L10n.t("lyrics.skipped")
-        }
+        menuLyricsDetails.reduce(lyricsStatus) { L10n.t("lyrics.source_append", $0, $1) }
+    }
 
-        var result = status
-        if let source = menuLyricsSourceLabel {
-            result = L10n.t("lyrics.source_append", result, source)
+    var menuBarLyricsStatus: String {
+        guard nowPlaying.availability == .ready else { return "" }
+        if isFetchingLyrics { return L10n.t("status.loading_lyrics") }
+        guard lyrics.availability != .skipped else { return "" }
+        return ([lyricsStatus] + menuLyricsDetails).joined(separator: "\n")
+    }
+
+    private var lyricsStatus: String {
+        switch lyrics.availability {
+        case .synced: L10n.t(lyrics.hasWordTiming ? "lyrics.synced_words" : "lyrics.synced", lyrics.lines.count)
+        case .plain: L10n.t("lyrics.plain", lyrics.plainLines.count)
+        case .instrumental: L10n.t("lyrics.instrumental")
+        case .notFound: L10n.t("lyrics.not_found")
+        case .error: L10n.t("lyrics.error", lyrics.detail ?? "")
+        case .skipped: L10n.t("lyrics.skipped")
         }
-        if let reason = lyrics.selectionReason {
-            result = L10n.t("lyrics.source_append", result, L10n.t(reason.displayNameKey))
-        }
-        if let coverage = currentTapSyncCoverageText {
-            result = L10n.t("lyrics.source_append", result, coverage)
-        }
-        return result
+    }
+
+    private var menuLyricsDetails: [String] {
+        [
+            menuLyricsSourceLabel,
+            lyrics.selectionReason.map { L10n.t($0.displayNameKey) },
+            currentTapSyncCoverageText
+        ].compactMap { $0 }
     }
 
     var menuLyricsSourceLabel: String? {

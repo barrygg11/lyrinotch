@@ -24,19 +24,144 @@ final class LyricsSearchStateTests: XCTestCase {
         state.hits = [hit]
         state.selectedHitID = hit.id
         XCTAssertEqual(state.selectedHit?.snapshot, hit.snapshot)
+        state.setFollowsPlayback(true)
+        XCTAssertTrue(state.followsPlayback)
         state.run(search: { _ in [hit] })
         XCTAssertNil(state.selectedHit)
+        XCTAssertNil(state.previewTimeline)
+        XCTAssertFalse(state.followsPlayback)
         await waitUntil { !state.isSearching }
         XCTAssertNil(state.selectedHitID)
         state.selectedHitID = hit.id
         XCTAssertNotNil(state.selectedHit)
+        state.setFollowsPlayback(true)
+        XCTAssertTrue(state.followsPlayback)
         state.trackDidChange(to: makeTrack(id: "new", name: "New"), trackKey: "new")
         XCTAssertNil(state.selectedHit)
         XCTAssertNil(state.selectedHitID)
+        XCTAssertNil(state.previewTimeline)
+        XCTAssertFalse(state.followsPlayback)
         state.hits = [hit]
         state.selectedHitID = hit.id
+        state.setFollowsPlayback(true)
         state.stop()
         XCTAssertNil(state.selectedHit)
+        XCTAssertNil(state.previewTimeline)
+        XCTAssertFalse(state.followsPlayback)
+    }
+
+    @MainActor
+    func testFollowIsOptInForTimedHitsAndStopsWhenSelectionIsHiddenOrUntimed() {
+        let state = LyricsSearchState()
+        state.prepare(for: makeTrack(id: "song", name: "Song"), trackKey: "song")
+        var plain = makeHit(id: "plain")
+        plain.hasSynced = false
+        plain.snapshot = LyricsSnapshot(availability: .plain, plainLines: ["Untimed"])
+        state.hits = [makeHit(id: "a"), makeHit(id: "b"), plain]
+        state.selectedHitID = "a"
+        XCTAssertFalse(state.followsPlayback)
+        state.setFollowsPlayback(true)
+        state.selectedHitID = "b"
+        XCTAssertTrue(state.followsPlayback)
+        state.setFollowsPlayback(false)
+        XCTAssertFalse(state.followsPlayback)
+        XCTAssertEqual(state.selectedHitID, "b")
+
+        state.setFollowsPlayback(true)
+        state.sourceFilter = "hidden"
+        XCTAssertFalse(state.followsPlayback)
+        XCTAssertNil(state.previewTimeline)
+        state.clearFilters()
+        state.selectedHitID = "a"
+        state.setFollowsPlayback(true)
+        state.selectedHitID = plain.id
+        XCTAssertFalse(state.followsPlayback)
+        state.setFollowsPlayback(true)
+        XCTAssertFalse(state.followsPlayback)
+        XCTAssertNil(state.previewTimeline)
+        XCTAssertEqual(state.selectedHit?.snapshot.plainLines, ["Untimed"])
+    }
+
+    func testFollowTimelineRejectsEmptyMalformedAndUntimedLyrics() {
+        var hit = makeHit(id: "candidate")
+        let invalidTimelines: [[LyricLine]] = [
+            [], [LyricLine(time: 0, text: " ")], [LyricLine(time: .nan, text: "Invalid")],
+            [LyricLine(time: 3, text: "Later"), LyricLine(time: 1, text: "Earlier")]
+        ]
+        for lines in invalidTimelines {
+            hit.snapshot.lines = lines
+            XCTAssertNil(LyricsSearchPreviewTimeline(hit))
+        }
+        hit.snapshot = LyricsSnapshot(availability: .instrumental, lines: [LyricLine(time: 1, text: "Intro")])
+        XCTAssertNil(LyricsSearchPreviewTimeline(hit))
+    }
+
+    func testFollowTracksPausesResumeAndSeeksWithoutPollingBetweenLines() throws {
+        var hit = makeHit(id: "candidate")
+        let times: [TimeInterval] = [3, 12, 20, 20, 42, 75]
+        hit.snapshot.lines = times.map { LyricLine(time: $0, text: "Verse") }
+        let timeline = try XCTUnwrap(LyricsSearchPreviewTimeline(hit))
+        let start = Date(timeIntervalSinceReferenceDate: 500)
+        var clock = PlaybackClock(sampledPosition: 2, sampledAt: start, isPlaying: true, duration: 70)
+        let intro = timeline.step(for: clock, at: start)
+        XCTAssertNil(intro.activeIndex)
+        XCTAssertEqual(intro.scrollTarget, 0)
+        XCTAssertEqual(intro.nextDelay, 1)
+        let boundary = timeline.step(for: clock, at: start.addingTimeInterval(18))
+        XCTAssertEqual(boundary.activeIndex, 3)
+        XCTAssertEqual(boundary.nextDelay, 22)
+
+        clock.setPlaying(false, at: start.addingTimeInterval(19))
+        let paused = timeline.step(for: clock, at: start.addingTimeInterval(50))
+        XCTAssertEqual(paused.activeIndex, 3)
+        XCTAssertNil(paused.nextDelay)
+        clock.seek(to: 5, at: start.addingTimeInterval(51))
+        XCTAssertEqual(timeline.step(for: clock, at: start.addingTimeInterval(52)).activeIndex, 0)
+        clock.setPlaying(true, at: start.addingTimeInterval(53))
+        XCTAssertEqual(timeline.step(for: clock, at: start.addingTimeInterval(55)).nextDelay, 5)
+        clock.seek(to: 50, at: start.addingTimeInterval(56))
+        let outro = timeline.step(for: clock, at: start.addingTimeInterval(56))
+        XCTAssertEqual(outro.activeIndex, 4)
+        XCTAssertNil(outro.nextDelay, "A candidate timestamp beyond the track end is unreachable.")
+    }
+
+    @MainActor
+    func testFollowReadsRawClockWithoutApplyingLyricsOrOffsets() async throws {
+        var track = makeTrack(id: "current", name: "Song")
+        track.isPlaying = false
+        track.position = 6
+        let snapshot = NowPlayingSnapshot(availability: .ready, track: track, source: .spotify)
+        let current = LyricsSnapshot(availability: .plain, plainLines: ["Original"])
+        let pins = PinnedLyricsStore.ephemeral()
+        let store = PreferencesStore.ephemeral()
+        store.save(AppPreferences(preferredLanguage: L10n.current, lyricOffsetSeconds: 2))
+        let model = AppModel(
+            store: store, lyricsService: LyricsService(pinnedLyricsStore: pins),
+            trackOffsetStore: .ephemeral(), tapSyncStore: .ephemeral(),
+            lyricsSnapshotOverride: { _ in current }, nowPlayingSnapshotOverride: { snapshot },
+            artworkImageOverride: { _, _ in nil }, rendersOverlay: false
+        )
+        defer { model.stop() }
+        model.lastTrackKey = "ready|\(TrackIdentity(track: snapshot.track).storageKey)"
+        await model.tick()
+        model.lyrics = current
+        model.nudgeTrackAutoOffset(by: 0.5)
+        model.prepareLyricsSearch()
+        var hit = makeHit(id: "candidate")
+        hit.snapshot.lines = [LyricLine(time: 5, text: "First"), LyricLine(time: 7, text: "Second")]
+        let search = model.lyricsSearch
+        search.hits = [hit]
+        search.selectedHitID = hit.id
+        search.setFollowsPlayback(true)
+        let clock = try XCTUnwrap(model.lyricsSearchPreviewClock)
+        XCTAssertEqual(clock.position(), 6)
+        XCTAssertEqual(search.previewTimeline?.step(for: clock).activeIndex, 0)
+        XCTAssertEqual(model.effectiveLyricOffsetSeconds, 2.5)
+        XCTAssertEqual(model.lyrics, current)
+        XCTAssertEqual(model.nowPlaying, snapshot)
+        XCTAssertNil(pins.snapshot(for: snapshot.track))
+        model.nowPlaying = NowPlayingSnapshot(availability: .ready, track: track, source: .appleMusic)
+        XCTAssertNil(model.lyricsSearchPreviewClock)
     }
 
     @MainActor

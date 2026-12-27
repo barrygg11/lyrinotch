@@ -29,6 +29,9 @@ struct NotchOverlayContent: Equatable {
     var syncStatusText: String?
     var trackOffsetSeconds: Double
     var hasTrackOffset: Bool
+    var reservesTranslationSpace = false
+    var recoveryActions: [LyricsRecoveryAction] = []
+    var isImportingLyrics = false
 
     func rendersSameContent(as other: Self) -> Bool {
         var lhs = self
@@ -40,7 +43,8 @@ struct NotchOverlayContent: Equatable {
                 OverlayUpdatePolicy.collapsedTimeKey(
                     lines: content.lines, position: content.position,
                     availability: content.lyricsAvailability,
-                    isPlaying: content.track.isPlaying, isLoading: content.isLoadingLyrics
+                    isPlaying: content.track.isPlaying, isLoading: content.isLoadingLyrics,
+                    highlightsWords: content.appearance.highlightsWords
                 )
             }
             guard timeKey(self) == timeKey(other) else { return false }
@@ -63,6 +67,7 @@ struct NotchOverlayCallbacks {
     var onNudgeTrackOffset: ((Double) -> Void)?
     var onResetTrackOffset: (() -> Void)?
     var onToggleTimingControls: (() -> Void)?
+    var onRecoverLyrics: ((LyricsRecoveryAction) -> Void)?
 }
 
 @MainActor
@@ -122,8 +127,15 @@ struct StatefulNotchOverlayView: View {
             onRefreshLyrics: callbacks.onRefreshLyrics,
             onNudgeTrackOffset: callbacks.onNudgeTrackOffset,
             onResetTrackOffset: callbacks.onResetTrackOffset,
-            onToggleTimingControls: callbacks.onToggleTimingControls
+            onToggleTimingControls: callbacks.onToggleTimingControls,
+            reservesTranslationSpace: content.reservesTranslationSpace,
+            recoveryActions: content.recoveryActions,
+            isImportingLyrics: content.isImportingLyrics,
+            onRecoverLyrics: callbacks.onRecoverLyrics
         )
+        // Release the expanded layout's last measured lyric on a cleared
+        // timeline while preserving the hosting view across playback ticks.
+        .id(content.lines.isEmpty)
     }
 }
 

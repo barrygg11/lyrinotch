@@ -7,33 +7,45 @@ import LyrinotchCore
 struct LyricsSettingsTab: View {
     @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.settingsFocus) private var settingsFocus
     @State private var isAdvancedExpanded = false
     @State private var isCalibrationDetailsExpanded = false
     @State private var isSelectingLocalLRC = false
+    @State private var importTarget: LocalLRCSelection?
+    @State private var timingFeedback: TimingFeedback = .automatic
+
+    private enum TimingFeedback {
+        case track, automatic, advanced
+    }
 
     var body: some View {
-        Form {
+        SettingsPage(title: L10n.t(SettingsTab.lyrics.titleKey)) {
             currentTrackSection
             sourceAndContentSections
-            automaticTimingSection
             globalTimingSection
+            automaticTimingSection
             advancedToolsSection
         }
-        .formStyle(.grouped)
-        .padding()
+        .onChange(of: settingsFocus, initial: true) { _, value in
+            if value?.sectionKey == "lyrics.advanced_tools" { isAdvancedExpanded = true }
+        }
+        .onChange(of: model.nowPlaying.trackIdentity) { _, _ in
+            timingFeedback = .automatic
+        }
         .fileImporter(
             isPresented: $isSelectingLocalLRC,
             allowedContentTypes: [UTType(filenameExtension: "lrc") ?? .plainText]
         ) { result in
+            defer { importTarget = nil }
             switch result {
-            case .success(let url): model.importLocalLRC(from: url)
+            case .success(let url): model.importLocalLRC(from: url, for: importTarget)
             case .failure(let error): model.reportLocalLRCSelectionError(error)
             }
         }
     }
 
     private var currentTrackSection: some View {
-        Section(L10n.t("section.current_lyrics")) {
+        SettingsSection(L10n.t("section.current_lyrics")) {
             Label(model.menuTrackTitle, systemImage: "music.note")
                 .font(.headline)
                 .lineLimit(2)
@@ -57,52 +69,67 @@ struct LyricsSettingsTab: View {
                     }
                 }
                 .buttonStyle(.bordered)
+                .disabled(model.isImportingLocalLRC)
             }
             if model.isImportingLocalLRC {
                 ProgressView(L10n.t("lrc_import.reading"))
+            } else if let status = model.lyricsTimelineOperationStatusText, !status.isEmpty {
+                SettingsHelpText(status)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text(L10n.t("timing.track_scope")).font(.subheadline.weight(.medium))
-                Text(LyricTimingFormatter.description(seconds: model.trackLyricOffsetSeconds))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 8) {
-                    Button(L10n.t("button.offset_plus")) { model.nudgeTrackAutoOffset(by: 0.5) }
-                    Button(L10n.t("button.offset_minus")) { model.nudgeTrackAutoOffset(by: -0.5) }
-                    Button(L10n.t("button.offset_reset")) { model.clearCurrentTrackAutoOffset() }
-                        .disabled(model.currentTrackAutoOffsetSeconds == nil)
+            if canAdjustTrackTiming {
+                SettingsRow {
+                    Text(L10n.t("timing.track_scope")).font(.subheadline.weight(.medium))
+                } control: {
+                    Text(LyricTimingFormatter.description(seconds: model.trackLyricOffsetSeconds))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.bordered)
-                .disabled(!hasCurrentTrack)
+                timingButtons(
+                    value: model.trackLyricOffsetSeconds, limit: 6,
+                    canReset: model.currentTrackAutoOffsetSeconds != nil,
+                    nudge: { seconds in
+                        timingFeedback = .track
+                        model.nudgeTrackAutoOffset(by: seconds)
+                    },
+                    reset: {
+                        timingFeedback = .track
+                        model.clearCurrentTrackAutoOffset()
+                    }
+                )
                 if abs(model.globalLyricOffsetSeconds) >= 0.05 {
                     SettingsHelpText(L10n.t("timing.effective", LyricTimingFormatter.description(
                         seconds: model.effectiveLyricOffsetSeconds
                     )))
                 }
-            }
-            if let status = model.lyricsTimelineOperationStatusText, !status.isEmpty {
-                SettingsHelpText(status)
+                timingStatus(for: .track)
             }
         }
+        .id("section.current_lyrics")
     }
 
     @ViewBuilder
     private var sourceAndContentSections: some View {
-        Section(L10n.t("section.lyrics_source")) {
-            Picker(L10n.t("picker.lyrics_source"), selection: lyricsSourceBinding) {
+        SettingsSection(L10n.t("section.lyrics_source")) {
+            SettingsPicker(L10n.t("picker.lyrics_source"), selection: lyricsSourceBinding) {
                 ForEach(LyricsSourcePreference.settingsCases, id: \.self) { preference in
                     Text(L10n.t(preference.displayNameKey)).tag(preference)
                 }
             }
             SettingsHelpText(L10n.t("help.lyrics_source"))
         }
-        Section(L10n.t("section.lyrics_content")) {
-            Toggle(L10n.t("toggle.display_traditional"), isOn: displayTraditionalBinding)
-            Toggle(L10n.t("toggle.show_translation"), isOn: showTranslationBinding)
+        .id("section.lyrics_source")
+        SettingsSection(L10n.t("section.lyrics_content")) {
+            SettingsToggle(L10n.t("toggle.display_traditional"), isOn: displayTraditionalBinding)
+            SettingsToggle(L10n.t("toggle.show_translation"), isOn: showTranslationBinding)
             SettingsHelpText(L10n.t("help.show_translation"))
             if model.preferences.showTranslation {
-                Picker(L10n.t("picker.translation_target"), selection: translationTargetBinding) {
+                SettingsToggle(L10n.t("toggle.translate_local_lyrics"), isOn: Binding(
+                    get: { model.preferences.allowLocalLyricsTranslation },
+                    set: { model.setAllowLocalLyricsTranslation($0) }
+                ))
+                SettingsHelpText(L10n.t("help.translate_local_lyrics"))
+                SettingsPicker(L10n.t("picker.translation_target"), selection: translationTargetBinding) {
                     Text("繁體中文").tag("zh-TW")
                     Text("简体中文").tag("zh-CN")
                     Text("English").tag("en")
@@ -110,78 +137,114 @@ struct LyricsSettingsTab: View {
                 }
             }
         }
+        .id("section.lyrics_content")
     }
 
     private var automaticTimingSection: some View {
-        Section(L10n.t("section.lyrics_timing")) {
-            Toggle(L10n.t("toggle.auto_calibrate_offset"), isOn: autoCalibrateOffsetBinding)
+        SettingsSection(L10n.t("section.lyrics_timing")) {
+            SettingsToggle(L10n.t("toggle.auto_calibrate_offset"), isOn: autoCalibrateOffsetBinding)
             SettingsHelpText(L10n.t("help.auto_calibrate_summary"))
-            if let status = model.offsetCalibrationStatusText, !status.isEmpty {
-                SettingsHelpText(status)
-            }
+            timingStatus(for: .automatic)
             DisclosureGroup(L10n.t("settings.learn_more"), isExpanded: $isCalibrationDetailsExpanded) {
                 SettingsHelpText(L10n.t("help.auto_calibrate_offset"))
             }
         }
+        .id("section.lyrics_timing")
     }
 
     private var globalTimingSection: some View {
-        Section(L10n.t("timing.global_scope")) {
+        SettingsSection(L10n.t("timing.global_scope")) {
             SettingsSliderRow(
                 LyricTimingFormatter.description(seconds: model.globalLyricOffsetSeconds),
                 value: lyricOffsetBinding, in: -5...5, step: 0.1
             )
-            HStack(spacing: 8) {
-                Button(L10n.t("button.offset_plus")) { model.nudgeLyricOffset(by: 0.5) }
-                Button(L10n.t("button.offset_minus")) { model.nudgeLyricOffset(by: -0.5) }
-                Button(L10n.t("button.offset_reset")) { model.resetLyricOffset() }
-                    .disabled(abs(model.globalLyricOffsetSeconds) < 0.05)
-            }
-            .buttonStyle(.bordered)
+            timingButtons(
+                value: model.globalLyricOffsetSeconds, limit: 5,
+                canReset: abs(model.globalLyricOffsetSeconds) >= 0.05,
+                nudge: model.nudgeLyricOffset(by:), reset: model.resetLyricOffset
+            )
             SettingsHelpText(L10n.t("help.lyric_offset"))
+        }
+        .id("timing.global_scope")
+    }
+
+    private func timingButtons(
+        value: Double, limit: Double, canReset: Bool,
+        nudge: @escaping (Double) -> Void, reset: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Button(L10n.t("button.offset_minus")) { nudge(-0.5) }
+                .disabled(value <= -limit)
+            Button(L10n.t("button.offset_plus")) { nudge(0.5) }
+                .disabled(value >= limit)
+            Button(L10n.t("button.offset_reset"), action: reset)
+                .disabled(!canReset)
+        }
+        .buttonStyle(.bordered)
+    }
+
+    @ViewBuilder
+    private func timingStatus(for section: TimingFeedback) -> some View {
+        let destination: TimingFeedback = timingFeedback == .advanced && !isAdvancedExpanded ? .track : timingFeedback
+        if section == destination, let status = model.offsetCalibrationStatusText, !status.isEmpty {
+            SettingsHelpText(status)
         }
     }
 
     private var advancedToolsSection: some View {
-        Section {
+        SettingsSection {
             DisclosureGroup(L10n.t("lyrics.advanced_tools"), isExpanded: $isAdvancedExpanded) {
                 VStack(alignment: .leading, spacing: 10) {
-                    if recoveryGuidance.allowsAdvancedTools {
-                        if !recoveryGuidance.actions.contains(.importLRC) {
-                            recoveryButton(.importLRC)
-                            SettingsHelpText(L10n.t("help.import_lrc"))
+                    if model.isImportingLocalLRC {
+                        SettingsHelpText(L10n.t("lrc_import.reading"))
+                    } else if model.isFetchingLyrics {
+                        SettingsHelpText(L10n.t("status.loading_lyrics"))
+                    } else if recoveryGuidance.allowsAdvancedTools {
+                        // Search opens this section directly, even if a shortcut
+                        // for the same action is available near the track title.
+                        recoveryButton(.importLRC)
+                        SettingsHelpText(L10n.t("help.import_lrc"))
+                        recoveryButton(.tapSync)
+                        SettingsHelpText(L10n.t(model.canStartTapSync ? "help.tap_sync_entry" : "help.tap_sync_unavailable"))
+                        if canAdjustTrackTiming {
                             Divider()
+                            advancedTimingTools
                         }
-                        if !recoveryGuidance.actions.contains(.tapSync) {
-                            recoveryButton(.tapSync)
-                            SettingsHelpText(L10n.t(model.canStartTapSync ? "help.tap_sync_entry" : "help.tap_sync_unavailable"))
-                            Divider()
-                        }
+                    } else if let hintKey = recoveryGuidance.hintKey {
+                        SettingsHelpText(L10n.t(hintKey))
                     }
-                    Text(L10n.t("section.track_calibration")).font(.subheadline.weight(.medium))
-                    Text(offsetBreakdownText)
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                    Button(L10n.t("button.align_next_line")) { model.alignOffsetToNextLineNow() }
-                        .disabled(!recoveryGuidance.allowsAdvancedTools)
-                    Button(L10n.t("button.recalibrate_offset")) { model.recalibrateCurrentTrackOffset() }
-                        .disabled(!recoveryGuidance.allowsAdvancedTools)
-                    SettingsHelpText(L10n.t("help.manual_track_offset"))
                 }
                 .buttonStyle(.bordered)
                 .padding(.vertical, 6)
             }
         }
+        .id("lyrics.advanced_tools")
+    }
+
+    @ViewBuilder
+    private var advancedTimingTools: some View {
+        Text(L10n.t("section.track_calibration")).font(.subheadline.weight(.medium))
+        Text(offsetBreakdownText)
+            .font(.callout.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+        Button(L10n.t("button.align_next_line")) {
+            timingFeedback = .advanced
+            model.alignOffsetToNextLineNow()
+        }
+        if model.lyrics.source != TapSyncProject.outputSource, !model.shouldOfferSyncedLyricsSearch {
+            Button(L10n.t("button.recalibrate_offset")) {
+                timingFeedback = .advanced
+                model.recalibrateCurrentTrackOffset()
+            }
+            .disabled(!model.tapSyncIsPlaying)
+        }
+        timingStatus(for: .advanced)
+        SettingsHelpText(L10n.t("help.manual_track_offset"))
     }
 
     private var recoveryGuidance: LyricsRecoveryGuidance {
-        LyricsRecoveryGuidance(
-            playerAvailability: model.nowPlaying.availability,
-            isLoading: model.isFetchingLyrics,
-            lyricsAvailability: model.lyrics.availability,
-            canStartTapSync: model.canStartTapSync
-        )
+        model.lyricsRecoveryGuidance
     }
 
     @ViewBuilder
@@ -201,6 +264,8 @@ struct LyricsSettingsTab: View {
             }
         case .importLRC:
             Button {
+                guard let target = model.localLRCSelection else { return }
+                importTarget = target
                 isSelectingLocalLRC = true
             } label: {
                 Label(L10n.t("button.import_lrc"), systemImage: "square.and.arrow.down")
@@ -218,6 +283,25 @@ struct LyricsSettingsTab: View {
 
     private var hasCurrentTrack: Bool {
         model.nowPlaying.availability == .ready
+    }
+
+    /// Manual timing works with estimated plain lyrics as well as synced lines.
+    /// Check content here without rehashing the timeline on every playback poll.
+    var canAdjustTrackTiming: Bool {
+        guard hasCurrentTrack, !model.isFetchingLyrics, !model.isImportingLocalLRC else { return false }
+        let lyrics = model.lyrics
+        switch lyrics.availability {
+        case .synced:
+            return lyrics.lines.allSatisfy { LyricsInputLimits.validTimestamp($0.time) != nil }
+                && lyrics.lines.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        case .plain:
+            if let duration = model.nowPlaying.track.duration, LyricsInputLimits.validDuration(duration) == nil {
+                return false
+            }
+            return lyrics.plainLines.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        case .instrumental, .notFound, .skipped, .error:
+            return false
+        }
     }
 
     private var offsetBreakdownText: String {
@@ -264,7 +348,10 @@ struct LyricsSettingsTab: View {
     private var autoCalibrateOffsetBinding: Binding<Bool> {
         Binding(
             get: { model.preferences.autoCalibrateLyricOffset },
-            set: { model.setAutoCalibrateLyricOffset($0) }
+            set: {
+                timingFeedback = .automatic
+                model.setAutoCalibrateLyricOffset($0)
+            }
         )
     }
 

@@ -2,44 +2,40 @@ import AppKit
 import SwiftUI
 import LyrinotchCore
 
-/// A static instance of the real overlay; preview controls never change playback or placement.
+/// The only synthetic word timeline. Production highlighting always uses source timestamps.
+enum WordTimingSample {
+    static let start: TimeInterval = 43
+    static let still: TimeInterval = 45
+
+    static var line: LyricLine {
+        let text = L10n.t("preview.current_lyric")
+        let characters = Array(text)
+        let offsets = characters.indices.filter { index in
+            !characters[index].isWhitespace && (index == 0 || characters[index - 1].isWhitespace)
+        }
+        let boundaries = offsets.count > 1 ? offsets : Array(characters.indices)
+        let timings = boundaries.enumerated().map { step, offset in
+            LyricWordTiming(time: start + 0.25 + 3.6 * Double(step) / Double(boundaries.count),
+                            characterOffset: offset)
+        }
+        return LyricLine(time: 30, text: text, wordTimings: timings)
+    }
+}
+
+/// Preview controls never change playback or placement.
 struct OverlayAppearancePreview: View {
     let appearance: OverlayAppearance
     let usesArtworkColor: Bool
     let artwork: NSImage?
     let artworkAccent: Color?
     let islandExtraWidth: CGFloat
+    var showsTranslation = false
 
-    @State private var presentation: OverlayPresentationStyle = .notchIsland
-    @State private var mode: IslandMode = .expanded
+    var presentation: OverlayPresentationStyle = .notchIsland
+    var mode: IslandMode = .expanded
+    var samplePosition = WordTimingSample.still
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Picker(L10n.t("preview.presentation"), selection: $presentation) {
-                Text(OverlayPresentationStyle.notchIsland.localizedName)
-                    .tag(OverlayPresentationStyle.notchIsland)
-                Text(OverlayPresentationStyle.floatingHUD.localizedName)
-                    .tag(OverlayPresentationStyle.floatingHUD)
-            }
-            .pickerStyle(.segmented)
-
-            Picker(L10n.t("preview.mode"), selection: $mode) {
-                ForEach(IslandMode.allCases, id: \.self) { mode in
-                    Text(mode.localizedName).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-
-            previewCanvas
-
-            SettingsHelpText(L10n.t(artwork == nil ? "preview.sample_help" : "preview.artwork_help"))
-            if usesArtworkColor && artworkAccent == nil {
-                SettingsHelpText(L10n.t("preview.artwork_unavailable"), tone: .tertiary)
-            }
-        }
-    }
-
-    private var previewCanvas: some View {
         GeometryReader { geometry in
             let layout = OverlayAppearancePreviewLayout(
                 presentation: presentation,
@@ -47,7 +43,9 @@ struct OverlayAppearancePreview: View {
                 islandExtraWidth: islandExtraWidth,
                 showAdjacentLines: appearance.showAdjacentLines,
                 fontSize: appearance.fontSize,
-                showTimingControls: appearance.showTimingControls
+                showTimingControls: appearance.showTimingControls,
+                showsTranslation: showsTranslation,
+                collapsedLyricText: L10n.t("preview.current_lyric")
             )
             let scale = layout.scaleToFit(geometry.size)
 
@@ -68,15 +66,9 @@ struct OverlayAppearancePreview: View {
                     transaction.disablesAnimations = true
                 }
         }
-        .frame(height: mode == .expanded ? 220 : 88)
-        .padding(.top, 8)
-        .background {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.primary.opacity(0.045))
-        }
     }
 
-    /// All player callbacks retain their nil defaults; playback and progress stay frozen.
+    /// All player callbacks retain their nil defaults.
     func overlay(presentation: OverlayPresentationStyle, mode: IslandMode) -> NotchOverlayView {
         NotchOverlayView(
             track: Track(
@@ -85,15 +77,15 @@ struct OverlayAppearancePreview: View {
                 artist: "",
                 album: nil,
                 duration: 180,
-                position: 45,
+                position: samplePosition,
                 isPlaying: true
             ),
             lines: [
                 LyricLine(time: 0, text: L10n.t("preview.previous_lyric")),
-                LyricLine(time: 30, text: L10n.t("preview.current_lyric")),
+                WordTimingSample.line,
                 LyricLine(time: 60, text: L10n.t("preview.next_lyric"))
             ],
-            position: 45,
+            position: samplePosition,
             appearance: appearance,
             islandMode: mode,
             deviceNotchSize: OverlayAppearancePreviewLayout.deviceNotchSize,
@@ -102,7 +94,9 @@ struct OverlayAppearancePreview: View {
             artwork: artwork,
             lyricAccent: usesArtworkColor ? artworkAccent : nil,
             islandExtraWidth: islandExtraWidth,
-            isPresentationActive: false
+            translationText: showsTranslation ? L10n.t("preview.translated_lyric") : nil,
+            isPresentationActive: false,
+            reservesTranslationSpace: showsTranslation
         )
     }
 }
@@ -117,25 +111,26 @@ struct OverlayAppearancePreviewLayout {
         mode: IslandMode,
         islandExtraWidth: CGFloat,
         showAdjacentLines: Bool,
-        fontSize: Double = 15,
-        showTimingControls: Bool = false
+        fontSize: Double = OverlayAppearance.defaultFontSize,
+        showTimingControls: Bool = false,
+        showsTranslation: Bool = false,
+        collapsedLyricText: String? = nil
     ) {
-        var size = IslandVisualGeometry.visualSize(
+        let collapsedLayout = IslandVisualGeometry.collapsedNotchLyricLayout(
+            text: collapsedLyricText, deviceNotch: Self.deviceNotchSize,
+            islandExtraWidth: islandExtraWidth, fontSize: fontSize
+        )
+        let size = IslandVisualGeometry.visualSize(
             presentation: presentation,
             mode: mode,
             deviceNotch: Self.deviceNotchSize,
             islandExtraWidth: islandExtraWidth,
             showAdjacentLines: showAdjacentLines,
+            hasTranslation: showsTranslation,
             fontSize: fontSize,
-            showTimingControls: showTimingControls
+            showTimingControls: showTimingControls,
+            collapsedNotchLyricHeight: collapsedLayout.height
         )
-        if presentation == .notchIsland {
-            // Expanded shell padding is already included in the shared geometry.
-            size.height += mode == .collapsed ? 2 : 0
-        } else if mode == .collapsed {
-            // The renderer permits 320pt of lyric text plus 98pt of artwork/activity chrome.
-            size.width = min(520, 418 + IslandVisualGeometry.clampedExtraWidth(islandExtraWidth))
-        }
         canvasSize = CGSize(width: size.width + 32, height: size.height + 24)
     }
 

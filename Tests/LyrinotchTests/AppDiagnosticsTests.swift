@@ -3,6 +3,43 @@ import XCTest
 @testable import LyrinotchCore
 
 final class AppDiagnosticsTests: XCTestCase {
+    func testGitHubReportOnlyOpensAnEmptyTemplate() throws {
+        var urls: [URL] = []
+        let result = AppInfo.openBugReport { url in
+            urls.append(url)
+            return true
+        }
+        XCTAssertEqual(result, .openedWeb)
+        XCTAssertEqual(urls.count, 1)
+        let url = try XCTUnwrap(urls.first)
+        XCTAssertEqual(url.host, "github.com")
+        XCTAssertTrue(url.path.hasSuffix("/issues/new"))
+        try assertEmptyReport(url, titleKey: "title")
+    }
+
+    func testMailFallbackAlsoOmitsDiagnosticsAndReportsOpenFailure() throws {
+        var urls: [URL] = []
+        let result = AppInfo.openBugReport { url in
+            urls.append(url)
+            return url.scheme == "mailto"
+        }
+        XCTAssertEqual(result, .openedMail)
+        XCTAssertEqual(urls.count, 2)
+        let url = try XCTUnwrap(urls.last)
+        XCTAssertEqual(url.scheme, "mailto")
+        try assertEmptyReport(url, titleKey: "subject")
+        XCTAssertEqual(AppInfo.openBugReport(openURL: { _ in false }), .openFailed)
+    }
+
+    private func assertEmptyReport(_ url: URL, titleKey: String) throws {
+        let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items.first { $0.name == titleKey }?.value, "Lyrinotch — bug report")
+        let headings = ["bug.what_happened", "bug.steps", "bug.expected"].map { "## " + L10n.t($0) }
+        let body = try XCTUnwrap(items.first { $0.name == "body" }?.value)
+        XCTAssertEqual(body.components(separatedBy: .newlines).filter { !$0.isEmpty }, headings)
+    }
+
     func testFrameCountersAreExportedWithoutFillingEventBuffer() {
         let diagnostics = AppDiagnostics()
         diagnostics.recordDisplayWakeup()

@@ -2,10 +2,45 @@ import XCTest
 @testable import LyrinotchCore
 
 final class PreferencesStoreTests: XCTestCase {
+    func testOldTranslationPreferenceDoesNotGrantAccessToLocalLyrics() throws {
+        let old = Data(#"{"showTranslation":true}"#.utf8)
+        var prefs = try JSONDecoder().decode(AppPreferences.self, from: old)
+        XCTAssertTrue(prefs.showTranslation)
+        XCTAssertFalse(prefs.allowLocalLyricsTranslation)
+        for source in ["lrclib", "NetEase", "lyrics.ovh"] {
+            XCTAssertTrue(prefs.allowsTranslation(of: .init(availability: .plain, source: source)))
+        }
+        let local: [String?] = [LocalLRCImporter.sourceIdentifier, TapSyncProject.outputSource,
+                                "apple-music", "unrecognized", nil]
+        for source in local {
+            XCTAssertFalse(prefs.allowsTranslation(of: .init(availability: .synced, source: source)))
+        }
+        let store = PreferencesStore.ephemeral()
+        prefs.allowLocalLyricsTranslation = true
+        store.save(prefs)
+        let reopened = store.load()
+        for source in local {
+            XCTAssertTrue(reopened.allowsTranslation(of: .init(availability: .synced, source: source)))
+        }
+        prefs.showTranslation = false
+        XCTAssertFalse(prefs.allowsTranslation(of: .init(availability: .plain, source: "lrclib")))
+    }
+
     func testRoundTrip() {
         let store = PreferencesStore.ephemeral()
         var prefs = AppPreferences.default
         prefs.isOverlayVisible = false
+        prefs.showsFloatingLyricsWindow = true
+        prefs.floatingLyricsWindowPosition = FloatingLyricsWindowPosition(
+            x: -250, y: 120, anchor: .init(displayID: "external", relativeX: 0.3, relativeY: 0.6)
+        )
+        prefs.floatingLyricsWindowSize = FloatingLyricsWindowSize(width: 560, height: 165)
+        prefs.floatingLyricsBackgroundOpacity = 0.25
+        prefs.floatingLyricsShadow = 0.4
+        prefs.floatingLyricsLocked = true
+        prefs.floatingLyricsFontSize = 32
+        prefs.floatingLyricsFont = .rounded
+        prefs.floatingLyricsColor = .mint
         prefs.appearance = OverlayAppearance(
             opacity: 0.55,
             fontSize: 20,
@@ -53,12 +88,59 @@ final class PreferencesStoreTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AppPreferences.self, from: data)
 
         XCTAssertFalse(decoded.isOverlayVisible)
+        XCTAssertFalse(decoded.showsFloatingLyricsWindow)
+        XCTAssertNil(decoded.floatingLyricsWindowPosition)
+        XCTAssertNil(decoded.floatingLyricsWindowSize)
+        XCTAssertEqual(decoded.floatingLyricsBackgroundOpacity, 0.60)
+        XCTAssertEqual(decoded.floatingLyricsShadow, 0.9)
+        XCTAssertFalse(decoded.floatingLyricsLocked)
+        XCTAssertEqual(decoded.floatingLyricsFontSize, OverlayAppearance.defaultFontSize)
+        XCTAssertEqual(decoded.floatingLyricsFont, .system)
+        XCTAssertEqual(decoded.floatingLyricsColor, .original)
         XCTAssertEqual(decoded.appearance, .default)
         XCTAssertEqual(decoded.screenPlacement, .preferNotched)
         XCTAssertEqual(decoded.lyricsSourcePreference, .lrclibOnly)
         XCTAssertEqual(decoded.preferredLanguage, .system)
         XCTAssertFalse(decoded.autoCalibrateLyricOffset)
         XCTAssertEqual(decoded.playerSelectionPreference, .automatic)
+    }
+
+    func testLegacyDesktopCoordinatesAndShadowLimits() throws {
+        let data = Data(#"{"floatingLyricsWindowPosition":{"x":-720,"y":80},"floatingLyricsShadow":1.8}"#.utf8)
+        var decoded = try JSONDecoder().decode(AppPreferences.self, from: data)
+        XCTAssertEqual(decoded.floatingLyricsWindowPosition, .init(x: -720, y: 80))
+        XCTAssertEqual(decoded.floatingLyricsShadow, 1)
+        decoded.floatingLyricsShadow = -0.1
+        XCTAssertEqual(decoded.floatingLyricsShadow, 0)
+        decoded.floatingLyricsShadow = .nan
+        XCTAssertEqual(decoded.floatingLyricsShadow, 0.9)
+    }
+
+    func testLegacyDesktopFontSizeFollowsOverlayOnlyDuringMigration() throws {
+        let small = Data(#"{"appearance":{"fontSize":12}}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(AppPreferences.self, from: small).floatingLyricsFontSize, 17)
+
+        let legacy = Data(#"{"appearance":{"fontSize":21}}"#.utf8)
+        var migrated = try JSONDecoder().decode(AppPreferences.self, from: legacy)
+        XCTAssertEqual(migrated.floatingLyricsFontSize, 21)
+        migrated.appearance.fontSize = 14
+        let store = PreferencesStore.ephemeral()
+        store.save(migrated)
+        XCTAssertEqual(store.load().floatingLyricsFontSize, 21)
+        XCTAssertEqual(store.load().appearance.fontSize, 14)
+    }
+
+    func testDesktopAppearanceClampsSizesAndRecoversUnknownStyleChoices() throws {
+        let data = Data(#"{"floatingLyricsLocked":true,"floatingLyricsFontSize":99,"floatingLyricsFont":"future","floatingLyricsColor":"new"}"#.utf8)
+        var preferences = try JSONDecoder().decode(AppPreferences.self, from: data)
+        XCTAssertTrue(preferences.floatingLyricsLocked)
+        XCTAssertEqual(preferences.floatingLyricsFont, .system)
+        XCTAssertEqual(preferences.floatingLyricsColor, .original)
+        XCTAssertEqual(preferences.floatingLyricsFontSize, 36)
+        preferences.floatingLyricsFontSize = 8
+        XCTAssertEqual(preferences.floatingLyricsFontSize, 17)
+        preferences.floatingLyricsFontSize = .nan
+        XCTAssertEqual(preferences.floatingLyricsFontSize, OverlayAppearance.defaultFontSize)
     }
 
     func testVerticalOffsetClampedOnInit() {

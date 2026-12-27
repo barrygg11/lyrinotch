@@ -136,15 +136,141 @@ final class TapSyncProjectStoreTests: XCTestCase {
 
             XCTAssertEqual(store.latest(for: track), project)
 
-            let data = try XCTUnwrap(defaults.data(forKey: key))
-            let persisted = try JSONDecoder().decode([String: TapSyncProject].self, from: data)
-            XCTAssertNil(persisted[legacyKey])
-            XCTAssertNotNil(persisted[TrackIdentity(track: track).storageKey])
+            store.flush()
+            XCTAssertNil(defaults.data(forKey: key))
+            let reopened = TapSyncProjectStore(defaults: defaults, key: key)
+            XCTAssertNil(reopened.latest(forTrackKey: legacyKey))
+            XCTAssertEqual(reopened.latest(for: track), project)
+            XCTAssertNil(reopened.latest(for: makeTrack(id: "legacy", source: .appleMusic)))
+        }
+    }
+
+    func testHotReadAndEditDoNotLoadOrRewriteUnrelatedProjects() throws {
+        let suite = "lyrinotch.tap-sync.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(RecordingDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "projects"
+        let first = makeTrack(id: "first")
+        let other = makeTrack(id: "other")
+        var project = try TapSyncProject(track: first, lyrics: lyrics("a", "b"))
+        let unrelated = try TapSyncProject(track: other, lyrics: lyrics("c", "d"))
+        defaults.set(try JSONEncoder().encode([project.trackKey: project, unrelated.trackKey: unrelated]), forKey: key)
+
+        let store = TapSyncProjectStore(defaults: defaults, key: key)
+        XCTAssertEqual(store.latest(for: first), project)
+        defaults.resetLog()
+        for _ in 0..<30 { XCTAssertEqual(store.latest(for: first), project) }
+        try project.recordOrReplaceAnchor(lineIndex: 0, playbackTime: 4)
+        store.set(project)
+        store.flush()
+
+        XCTAssertTrue(defaults.reads.isEmpty)
+        XCTAssertEqual(Set(defaults.writes), ["\(key).v2.project.\(project.trackKey)", "\(key).v2.index"])
+        let reopened = TapSyncProjectStore(defaults: defaults, key: key)
+        XCTAssertEqual(reopened.latest(for: first), project)
+        XCTAssertEqual(reopened.latest(for: other), unrelated)
+    }
+
+    func testRapidEditsAndUndoAreVisibleAcrossAlreadyOpenInstances() throws {
+        let suite = "lyrinotch.tap-sync.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let writer = TapSyncProjectStore(defaults: defaults)
+        let reader = TapSyncProjectStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        defer { writer.flush() }
+        let track = makeTrack(id: "rapid")
+        var project = try writer.prepare(for: track, lyrics: lyrics("a", "b"))
+        XCTAssertEqual(reader.latest(for: track), project)
+        for n in 1...100 {
+            try project.recordOrReplaceAnchor(lineIndex: 0, playbackTime: Double(n))
+            writer.set(project)
+            XCTAssertEqual(writer.latest(for: track), project)
+        }
+        var loaded = try XCTUnwrap(reader.latest(for: track))
+        XCTAssertEqual(loaded, project)
+        XCTAssertTrue(loaded.undoLastEdit())
+        XCTAssertEqual(loaded.anchors.first?.playbackTime, 99)
+        reader.set(loaded)
+        XCTAssertEqual(writer.latest(for: track), loaded)
+        reader.flush()
+        let reopened = TapSyncProjectStore(defaults: defaults)
+        XCTAssertEqual(reopened.latest(for: track), loaded)
+    }
+
+    func testRemovalAndClearWinOverPendingWritesAndInvalidateOtherReaders() throws {
+        try withStore { defaults, key, store in
+            let other = TapSyncProjectStore(defaults: defaults, key: key)
+            let track = makeTrack(id: "pending")
+            var project = try store.prepare(for: track, lyrics: lyrics("original"))
+            XCTAssertEqual(other.latest(for: track), project)
+            for time in 1...20 {
+                try project.recordOrReplaceAnchor(lineIndex: 0, playbackTime: Double(time))
+                store.set(project)
+            }
+            store.remove(for: track)
+            XCTAssertNil(other.latest(for: track))
+            store.set(project)
+            XCTAssertEqual(other.latest(for: track), project)
+            try store.prepare(for: makeTrack(id: "second"), lyrics: lyrics("second"))
+            store.set(project)
+            defaults.set("untouched", forKey: "another-setting")
+            other.clearAll()
+            store.flush()
+            XCTAssertNil(store.latest(for: track))
+            XCTAssertNil(TapSyncProjectStore(defaults: defaults, key: key).latest(for: track))
+            XCTAssertEqual(defaults.string(forKey: "another-setting"), "untouched")
+            XCTAssertFalse(defaults.dictionaryRepresentation().keys.contains { $0.hasPrefix(key) })
+        }
+    }
+
+    func testDamagedIndexDoesNotLoseOtherProjects() throws {
+        try withStore { defaults, key, store in
+            let track = makeTrack(id: "survivor")
+            let project = try store.prepare(for: track, lyrics: lyrics("first"))
+            store.flush()
+            defaults.set(Data([0xff]), forKey: "\(key).v2.index")
+            let reopened = TapSyncProjectStore(defaults: defaults, key: key)
+            XCTAssertEqual(reopened.latest(for: track), project)
+            try reopened.prepare(for: makeTrack(id: "another"), lyrics: lyrics("second"))
+            reopened.flush()
+            XCTAssertEqual(TapSyncProjectStore(defaults: defaults, key: key).latest(for: track), project)
+            defaults.removeObject(forKey: "\(key).v2.index")
+            XCTAssertEqual(TapSyncProjectStore(defaults: defaults, key: key).latest(for: track), project)
+        }
+    }
+
+    func testRestoredProjectSurvivesEvictionAndCanUndo() throws {
+        try withStore(maximumEntries: 1) { defaults, key, store in
+            let track = makeTrack(id: "restored")
+            var draft = try TapSyncProject(track: track, lyrics: lyrics("first", "second"))
+            try draft.recordOrReplaceAnchor(lineIndex: 0, playbackTime: 5, updatedAt: Date(timeIntervalSince1970: 1))
+            try store.prepare(for: makeTrack(id: "recent"), lyrics: lyrics("other"), updatedAt: Date(timeIntervalSince1970: 2))
+            store.set(draft.restored(at: Date(timeIntervalSince1970: 3)))
+            let reopened = TapSyncProjectStore(defaults: defaults, key: key)
+            var restored = try XCTUnwrap(reopened.latest(for: track))
+            XCTAssertEqual(restored.anchors, draft.anchors)
+            XCTAssertTrue(restored.undoLastEdit())
+            XCTAssertTrue(restored.anchors.isEmpty)
+        }
+    }
+
+    func testUnencodableMetadataCannotEvictAnExistingDraft() throws {
+        try withStore(maximumEntries: 1) { defaults, key, store in
+            let track = makeTrack(id: "keep")
+            let project = try store.prepare(for: track, lyrics: lyrics("saved draft"))
+            let badTrack = makeTrack(id: "bad-duration")
+            var invalid = lyrics("invalid metadata")
+            invalid.matchedTrack = LyricsMatchMetadata(title: "bad", artist: "artist", duration: .nan)
+            store.set(try TapSyncProject(track: badTrack, lyrics: invalid))
+
+            XCTAssertNil(store.latest(for: badTrack))
+            store.flush()
+            XCTAssertEqual(TapSyncProjectStore(defaults: defaults, key: key).latest(for: track), project)
         }
     }
 
     func testMaximumEntryBoundEvictsOldestProject() throws {
-        try withStore(maximumEntries: 2) { _, _, store in
+        try withStore(maximumEntries: 2) { defaults, key, store in
             let first = makeTrack(id: "first")
             let second = makeTrack(id: "second")
             let third = makeTrack(id: "third")
@@ -167,6 +293,10 @@ final class TapSyncProjectStoreTests: XCTestCase {
             XCTAssertNil(store.latest(for: first))
             XCTAssertNotNil(store.latest(for: second))
             XCTAssertNotNil(store.latest(for: third))
+            store.flush()
+            let reopened = TapSyncProjectStore(defaults: defaults, key: key)
+            XCTAssertNil(reopened.latest(for: first))
+            XCTAssertEqual(defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("\(key).v2.project.") }.count, 2)
         }
     }
 
@@ -244,6 +374,7 @@ final class TapSyncProjectStoreTests: XCTestCase {
             key: key,
             maximumEntries: maximumEntries
         )
+        defer { store.flush() }
         try body(defaults, key, store)
     }
 
@@ -269,5 +400,31 @@ final class TapSyncProjectStoreTests: XCTestCase {
             isPlaying: true,
             source: source
         )
+    }
+}
+
+/// Count defaults accesses independently of timing or the size of the test machine.
+private final class RecordingDefaults: UserDefaults, @unchecked Sendable {
+    private let lock = NSLock()
+    private var readLog = [String]()
+    private var writeLog = [String]()
+    var reads: [String] { lock.withLock { readLog } }
+    var writes: [String] { lock.withLock { writeLog } }
+
+    func resetLog() {
+        lock.withLock {
+            readLog.removeAll()
+            writeLog.removeAll()
+        }
+    }
+
+    override func data(forKey defaultName: String) -> Data? {
+        lock.withLock { readLog.append(defaultName) }
+        return super.data(forKey: defaultName)
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        lock.withLock { writeLog.append(defaultName) }
+        super.set(value, forKey: defaultName)
     }
 }

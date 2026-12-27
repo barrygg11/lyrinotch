@@ -14,6 +14,35 @@ public enum AppleMusicLyricsError: Error, LocalizedError, Sendable, Equatable {
 
 /// Reads plain lyrics from Music.app (`lyrics of current track`) when available.
 public struct AppleMusicLyricsFetcher: LyricsFetching {
+    public static let lyricsScript = """
+    set sep to character id 30
+    try
+      tell application "Music"
+        if not (exists current track) then return "NOT_FOUND"
+        set t to current track
+        set tid to ""
+        try
+          set tid to (persistent ID of t as text)
+        end try
+        if tid is "" then
+          try
+            set tid to (database ID of t as text)
+          end try
+        end if
+        set trackName to (name of t as text)
+        set trackArtist to (artist of t as text)
+        if tid contains sep or trackName contains sep or trackArtist contains sep then
+          return "ERROR" & sep & "Unsupported separator in track metadata"
+        end if
+        set lyr to lyrics of t
+        if lyr is missing value then return "NOT_FOUND"
+        return "OK" & sep & tid & sep & trackName & sep & trackArtist & sep & (duration of t as text) & sep & (lyr as text)
+      end tell
+    on error errMsg
+      return "ERROR" & sep & errMsg
+    end try
+    """
+
     private let executor: any AppleScriptExecuting
 
     public init(executor: any AppleScriptExecuting = ProcessAppleScriptExecutor()) {
@@ -21,30 +50,7 @@ public struct AppleMusicLyricsFetcher: LyricsFetching {
     }
 
     public func fetch(for track: Track) async throws -> LyricsSnapshot {
-        let script = """
-        set sep to character id 30
-        try
-          tell application "Music"
-            if not (exists current track) then return "NOT_FOUND"
-            set t to current track
-            set tid to ""
-            try
-              set tid to (persistent ID of t as text)
-            end try
-            if tid is "" then
-              try
-                set tid to (database ID of t as text)
-              end try
-            end if
-            set lyr to lyrics of t
-            if lyr is missing value then return "NOT_FOUND"
-            return "OK" & sep & tid & sep & (name of t as text) & sep & (artist of t as text) & sep & (duration of t as text) & sep & (lyr as text)
-          end tell
-        on error errMsg
-          return "ERROR" & sep & errMsg
-        end try
-        """
-        let raw = try await executor.run(script: script)
+        let raw = try await executor.run(script: Self.lyricsScript)
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "NOT_FOUND" else {
             return LyricsSnapshot(

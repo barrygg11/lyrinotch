@@ -101,8 +101,23 @@ enum UpdateChecker {
         case failed(message: String)
     }
 
+    static let defaultMetadataSession: URLSession = URLSession(
+        configuration: makeEphemeralSessionConfiguration()
+    )
+
+    static func makeEphemeralSessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCredentialStorage = nil
+        return configuration
+    }
+
     /// Query `GET /repos/{owner}/{repo}/releases/latest`.
-    static func checkForUpdates(session: URLSession = .shared) async -> Outcome {
+    static func checkForUpdates(session: URLSession = defaultMetadataSession) async -> Outcome {
         guard let repo = AppInfo.githubRepositoryPath else {
             return .notConfigured
         }
@@ -119,9 +134,14 @@ enum UpdateChecker {
 
         do {
             let loaded = try await BoundedResponseLoader.data(
-                for: request, in: session, maximumBytes: maximumMetadataBytes
+                for: request,
+                in: session,
+                maximumBytes: maximumMetadataBytes,
+                allowRedirect: { ReleaseUpdatePolicy.isTrustedGitHubAPIURL($0) }
             )
-            guard loaded.response.url?.scheme?.lowercased() == "https" else {
+            guard let responseURL = loaded.response.url,
+                  ReleaseUpdatePolicy.isTrustedGitHubAPIURL(responseURL)
+            else {
                 return .failed(message: L10n.t("update.untrusted_download"))
             }
             if loaded.response.statusCode == 404 {
@@ -165,6 +185,8 @@ enum UpdateChecker {
                 )
             }
             return .upToDate(current: current, latest: latestRaw)
+        } catch BoundedResponseError.untrustedRedirect {
+            return .failed(message: L10n.t("update.untrusted_download"))
         } catch {
             return .failed(message: L10n.t("update.failed", error.localizedDescription))
         }
@@ -199,6 +221,12 @@ enum UpdateChecker {
         else {
             return .failed(message: L10n.t("update.untrusted_download"))
         }
+        guard ReleaseUpdatePolicy.compareVersions(
+            ReleaseUpdatePolicy.normalizeVersion(expectedVersion),
+            ReleaseUpdatePolicy.normalizeVersion(AppInfo.shortVersion)
+        ) > 0 else {
+            return .failed(message: L10n.t("update.validation_failed", "expected version is not newer"))
+        }
         let runningApp = Bundle.main.bundleURL
         guard runningApp.pathExtension == "app" else {
             return .failed(message: L10n.t("update.secure_install_unavailable"))
@@ -227,12 +255,31 @@ enum UpdateChecker {
         do {
             let delegate = DownloadProgressDelegate(
                 maximumBytes: maximumUpdateDownloadBytes,
+                repositoryPath: repo,
                 onProgress: progress
             )
-            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            let session = URLSession(
+                configuration: makeEphemeralSessionConfiguration(),
+                delegate: delegate,
+                delegateQueue: nil
+            )
             defer { session.invalidateAndCancel() }
-            let (bytes, response) = try await session.download(from: asset.url)
-            guard response.url?.scheme?.lowercased() == "https" else {
+            let (bytes, response): (URL, URLResponse)
+            do {
+                (bytes, response) = try await session.download(from: asset.url)
+            } catch {
+                if delegate.didRejectRedirect {
+                    return .failed(message: L10n.t("update.untrusted_download"))
+                }
+                throw error
+            }
+            guard !delegate.didRejectRedirect,
+                  let finalURL = response.url,
+                  ReleaseUpdatePolicy.isTrustedGitHubAssetDownloadRedirectURL(
+                      finalURL,
+                      repositoryPath: repo
+                  )
+            else {
                 return .failed(message: L10n.t("update.untrusted_download"))
             }
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
@@ -260,11 +307,33 @@ enum UpdateChecker {
             return .failed(message: L10n.t("update.download_failed", error.localizedDescription))
         }
 
+        // Verify the Developer ID signature on the DMG before asking hdiutil
+        // to parse or mount it.
+        if let dmgValidationError = UpdateAppValidator.diskImageSignatureError(
+            at: dmgPath,
+            teamIdentifier: expectedTeamID
+        ) {
+            return .failed(message: L10n.t(
+                "update.validation_failed",
+                "disk image: \(dmgValidationError)"
+            ))
+        }
+
         progress?(0.85)
 
-        // Mount DMG (read-only).
+        let mountRoot = tempDir.appendingPathComponent("mount", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: mountRoot, withIntermediateDirectories: true)
+        } catch {
+            return .failed(message: L10n.t("update.mount_failed", error.localizedDescription))
+        }
+
+        // Mount DMG read-only inside our per-user temporary directory.
         let attach = await runProcess("/usr/bin/hdiutil", arguments: [
-            "attach", dmgPath.path, "-nobrowse", "-readonly", "-plist"
+            "attach", dmgPath.path,
+            "-nobrowse", "-noautoopen", "-readonly",
+            "-mountrandom", mountRoot.path,
+            "-plist"
         ])
         guard attach.exitCode == 0 else {
             return .failed(message: L10n.t("update.mount_failed", attach.stderr))
@@ -272,6 +341,15 @@ enum UpdateChecker {
 
         guard let mountPoint = mountPoint(fromHdiutilPlist: attach.stdout) else {
             return .failed(message: L10n.t("update.mount_failed", "no mount point"))
+        }
+        let resolvedMountRoot = mountRoot.standardizedFileURL.resolvingSymlinksInPath().path
+        let resolvedMountPoint = URL(fileURLWithPath: mountPoint)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+        guard resolvedMountPoint.hasPrefix(resolvedMountRoot + "/") else {
+            _ = await runProcess("/usr/bin/hdiutil", arguments: ["detach", mountPoint, "-force"])
+            return .failed(message: L10n.t("update.mount_failed", "unexpected mount point"))
         }
 
         progress?(0.90)
@@ -419,16 +497,45 @@ enum UpdateChecker {
 /// (reserving 0.8–1.0 for mount/copy/relaunch).
 private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let maximumBytes: Int64
+    private let repositoryPath: String
     private let onProgress: (@Sendable (Double) -> Void)?
     private let lock = NSLock()
     private var exceededLimit = false
+    private var rejectedRedirect = false
 
-    init(maximumBytes: Int64, onProgress: (@Sendable (Double) -> Void)?) {
+    init(
+        maximumBytes: Int64,
+        repositoryPath: String,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) {
         self.maximumBytes = maximumBytes
+        self.repositoryPath = repositoryPath
         self.onProgress = onProgress
     }
 
     var didExceedLimit: Bool { lock.withLock { exceededLimit } }
+    var didRejectRedirect: Bool { lock.withLock { rejectedRedirect } }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let target = request.url,
+              ReleaseUpdatePolicy.isTrustedGitHubAssetDownloadRedirectURL(
+                  target,
+                  repositoryPath: repositoryPath
+              )
+        else {
+            lock.withLock { rejectedRedirect = true }
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
 
     func urlSession(
         _ session: URLSession,

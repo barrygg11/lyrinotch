@@ -2,9 +2,7 @@ import LyrinotchCore
 
 /// Chooses only recovery actions that can run for the current player/lyrics state.
 struct LyricsRecoveryGuidance {
-    enum Action: Hashable {
-        case search, retry, importLRC, tapSync
-    }
+    typealias Action = LyricsRecoveryAction
 
     let actions: [Action]
     let hintKey: String?
@@ -30,7 +28,10 @@ struct LyricsRecoveryGuidance {
         }
         allowsAdvancedTools = true
         switch lyricsAvailability {
-        case .notFound, .error, .skipped:
+        case .error:
+            actions = [.retry, .search, .importLRC]
+            hintKey = "lyrics.guide.missing"
+        case .notFound, .skipped:
             actions = [.search, .retry, .importLRC]
             hintKey = "lyrics.guide.missing"
         case .plain where canStartTapSync:

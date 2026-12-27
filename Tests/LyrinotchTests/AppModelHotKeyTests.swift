@@ -4,6 +4,19 @@ import LyrinotchCore
 
 final class AppModelHotKeyTests: XCTestCase {
     @MainActor
+    func testFirstPointerEntryAfterHotKeyCollapseExpandsIsland() {
+        let model = AppModel(store: .ephemeral(), rendersOverlay: false)
+        defer { model.stop() }
+        model.setIslandPointerInside(false)
+        model.toggleExpand()
+        XCTAssertEqual(model.effectiveIslandMode, .expanded)
+        model.toggleExpand()
+        XCTAssertEqual(model.effectiveIslandMode, .collapsed)
+        model.setIslandPointerInside(true)
+        XCTAssertEqual(model.effectiveIslandMode, .expanded)
+    }
+
+    @MainActor
     func testCustomizedAndDisabledShortcutsPersistAndResetIndividually() {
         let store = PreferencesStore.ephemeral()
         store.save(AppPreferences(hotKeyEnabled: false))

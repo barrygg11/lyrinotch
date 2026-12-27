@@ -83,7 +83,51 @@ final class UpdateVersionTests: XCTestCase {
             "https://github.com/acme/lyrinotch/releases/download/v1%2Fother/file.dmg",
             "https://github.com/acme/lyrinotch/releases/download/v1%5Cother/file.dmg"
         ] {
+            XCTAssertFalse(ReleaseUpdatePolicy.isTrustedGitHubAssetDownloadRedirectURL(
+                try XCTUnwrap(URL(string: raw)), repositoryPath: "acme/lyrinotch"
+            ), raw)
             XCTAssertFalse(ReleaseUpdatePolicy.isTrustedGitHubReleaseAssetURL(
+                try XCTUnwrap(URL(string: raw)), repositoryPath: "acme/lyrinotch"
+            ), raw)
+        }
+    }
+
+    func testTrustedGitHubAPIAndAssetRedirectURLs() throws {
+        XCTAssertTrue(ReleaseUpdatePolicy.isTrustedGitHubAPIURL(
+            try XCTUnwrap(URL(string: "https://api.github.com/repos/acme/lyrinotch/releases/latest"))
+        ))
+        for raw in [
+            "http://api.github.com/repos/acme/lyrinotch/releases/latest",
+            "https://api.github.com.evil.test/repos/acme/lyrinotch/releases/latest",
+            "https://user@api.github.com/repos/acme/lyrinotch/releases/latest",
+            "https://api.github.com:8443/repos/acme/lyrinotch/releases/latest"
+        ] {
+            XCTAssertFalse(ReleaseUpdatePolicy.isTrustedGitHubAPIURL(
+                try XCTUnwrap(URL(string: raw))
+            ), raw)
+        }
+
+        for raw in [
+            "https://github.com/acme/lyrinotch/releases/download/v1.2/Lyrinotch.dmg",
+            "https://objects.githubusercontent.com/github-production-release-asset-123/file.dmg",
+            "https://objects-origin.githubusercontent.com/file.dmg",
+            "https://release-assets.githubusercontent.com/github-production-release-asset-123/file.dmg",
+            "https://github-releases.githubusercontent.com/123/file.dmg"
+        ] {
+            XCTAssertTrue(ReleaseUpdatePolicy.isTrustedGitHubAssetDownloadRedirectURL(
+                try XCTUnwrap(URL(string: raw)), repositoryPath: "acme/lyrinotch"
+            ), raw)
+        }
+
+        for raw in [
+            "http://objects.githubusercontent.com/file.dmg",
+            "https://raw.githubusercontent.com/acme/lyrinotch/main/Lyrinotch.dmg",
+            "https://evil.example/Lyrinotch.dmg",
+            "https://github.com/acme/other/releases/download/v1.2/Lyrinotch.dmg",
+            "https://user@objects.githubusercontent.com/file.dmg",
+            "https://release-assets.githubusercontent.com:8443/file.dmg"
+        ] {
+            XCTAssertFalse(ReleaseUpdatePolicy.isTrustedGitHubAssetDownloadRedirectURL(
                 try XCTUnwrap(URL(string: raw)), repositoryPath: "acme/lyrinotch"
             ), raw)
         }

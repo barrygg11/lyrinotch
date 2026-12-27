@@ -121,11 +121,17 @@ final class TrackIdentityTests: XCTestCase {
 
         XCTAssertEqual(store.snapshot(for: track), snapshot)
 
-        let data = try XCTUnwrap(defaults.data(forKey: defaultsKey))
-        let migrated = try JSONDecoder().decode([String: LegacyPinnedEntry].self, from: data)
+        XCTAssertNil(defaults.data(forKey: defaultsKey))
         let modernKey = TrackIdentity(track: track).storageKey
-        XCTAssertEqual(migrated[modernKey]?.snapshot, snapshot)
-        XCTAssertNil(migrated[legacyKey])
+        let prefix = "\(defaultsKey).v2.entry."
+        let data = try XCTUnwrap(defaults.data(forKey: prefix + modernKey))
+        let migrated = try JSONDecoder().decode(LegacyPinnedEntry.self, from: data)
+        XCTAssertEqual(migrated.snapshot, snapshot)
+        XCTAssertEqual(migrated.updatedAt, legacy.updatedAt)
+        XCTAssertNil(defaults.data(forKey: prefix + legacyKey))
+        let reopened = PinnedLyricsStore(defaults: defaults, key: defaultsKey)
+        XCTAssertEqual(reopened.snapshot(for: track), snapshot)
+        XCTAssertNil(reopened.snapshot(for: makeTrack(id: "legacy-id", source: .appleMusic)))
     }
 
     func testOffsetStoreReadsAndMigratesLegacyMetadataKey() throws {

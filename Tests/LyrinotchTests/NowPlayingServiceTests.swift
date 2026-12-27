@@ -61,6 +61,26 @@ final class NowPlayingServiceTests: XCTestCase {
         XCTAssertEqual(snap.availability, .playerNotRunning)
     }
 
+    func testProcessFilterSkipsClosedPlayersEvenWhenPreferredOrPaused() async {
+        let executor = RoutingExecutor(
+            spotify: [Self.spotifyPayload(state: "paused", name: "Spotify")],
+            music: [Self.musicPayload(state: "paused", name: "Music")]
+        )
+        let service = NowPlayingService(executor: executor)
+        let idle = await service.snapshot(runningSources: [])
+        XCTAssertEqual(idle.availability, .playerNotRunning)
+        let initial = await executor.counts()
+        XCTAssertEqual(initial.spotify + initial.music, 0)
+
+        let spotify = await service.snapshot(preferredSource: .appleMusic, runningSources: [.spotify])
+        let music = await service.snapshot(preferredSource: .spotify, runningSources: [.appleMusic])
+        XCTAssertEqual(spotify.source, .spotify)
+        XCTAssertEqual(music.source, .appleMusic)
+        let calls = await executor.counts()
+        XCTAssertEqual(calls.spotify, 1)
+        XCTAssertEqual(calls.music, 1)
+    }
+
     func testActivePlayerAffinitySkipsOtherPlayerWhileStillPlaying() async {
         let executor = RoutingExecutor(
             spotify: [Self.spotifyPayload(state: "playing", name: "Spotify Song")],

@@ -35,6 +35,9 @@ public struct NotchOverlayView: View {
     /// Whether a saved automatic/manual per-track correction exists, including 0.0s.
     public var hasTrackOffset: Bool
     public var isPresentationActive: Bool
+    public var reservesTranslationSpace: Bool
+    public var recoveryActions: [LyricsRecoveryAction]
+    public var isImportingLyrics: Bool
 
     public var onToggleExpand: (() -> Void)?
     public var onPlayPause: (() -> Void)?
@@ -46,9 +49,11 @@ public struct NotchOverlayView: View {
     public var onNudgeTrackOffset: ((Double) -> Void)?
     public var onResetTrackOffset: (() -> Void)?
     public var onToggleTimingControls: (() -> Void)?
+    public var onRecoverLyrics: ((LyricsRecoveryAction) -> Void)?
 
     @State private var scrubFraction: Double?
     @State private var isScrubbing = false
+    @State private var expandedLyricLayout = ExpandedLyricLayout()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
@@ -81,7 +86,11 @@ public struct NotchOverlayView: View {
         onRefreshLyrics: (() -> Void)? = nil,
         onNudgeTrackOffset: ((Double) -> Void)? = nil,
         onResetTrackOffset: (() -> Void)? = nil,
-        onToggleTimingControls: (() -> Void)? = nil
+        onToggleTimingControls: (() -> Void)? = nil,
+        reservesTranslationSpace: Bool = false,
+        recoveryActions: [LyricsRecoveryAction] = [],
+        isImportingLyrics: Bool = false,
+        onRecoverLyrics: ((LyricsRecoveryAction) -> Void)? = nil
     ) {
         self.track = track
         self.lines = lines
@@ -113,59 +122,21 @@ public struct NotchOverlayView: View {
         self.onNudgeTrackOffset = onNudgeTrackOffset
         self.onResetTrackOffset = onResetTrackOffset
         self.onToggleTimingControls = onToggleTimingControls
+        self.reservesTranslationSpace = reservesTranslationSpace
+        self.recoveryActions = recoveryActions
+        self.isImportingLyrics = isImportingLyrics
+        self.onRecoverLyrics = onRecoverLyrics
     }
 
     private var isExpanded: Bool { islandMode == .expanded }
     private var isNotch: Bool { presentationStyle == .notchIsland }
 
-    /// Dynamic Island–style spring (matches reference screen recording silkiness).
-    /// Slight overshoot, settles cleanly — not snappy, not mushy.
-    private var spring: Animation? {
-        reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.78, blendDuration: 0)
+    private var lyricFade: Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.12)
     }
 
-    /// Content fade slightly lagging the shell for a layered feel.
-    private var contentSpring: Animation? {
-        reduceMotion ? nil : .spring(response: 0.48, dampingFraction: 0.86, blendDuration: 0)
-    }
-
-    /// Lyric line changes only — soft enough to read, quick enough for dense LRC.
-    private var lyricSpring: Animation? {
-        reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)
-    }
-
-    private var accentAnimation: Animation? {
-        reduceMotion ? nil : .easeOut(duration: 0.25)
-    }
-
-    /// Incoming text starts fully visible at its timestamp. Motion may continue,
-    /// but readability must not wait for an opacity animation to finish.
-    private var lyricLineTransition: AnyTransition {
-        guard !reduceMotion else { return .identity }
-        return .asymmetric(
-            insertion: .offset(y: 6)
-                .combined(with: .scale(scale: 0.96)),
-            removal: .opacity
-                .combined(with: .offset(y: -8))
-                .combined(with: .scale(scale: 1.02))
-        )
-    }
-
-    /// Adjacent lines shift more subtly so the stack feels continuous.
-    private var adjacentLineTransition: AnyTransition {
-        guard !reduceMotion else { return .identity }
-        return .asymmetric(
-            insertion: .offset(y: 4),
-            removal: .opacity.combined(with: .offset(y: -4))
-        )
-    }
-
-    private var collapsedLineTransition: AnyTransition {
-        guard !reduceMotion else { return .identity }
-        return .asymmetric(
-            insertion: .offset(y: 4),
-            removal: .opacity.combined(with: .offset(y: -4))
-        )
+    private var lyricTransition: AnyTransition {
+        reduceMotion ? .identity : .opacity
     }
 
     public var body: some View {
@@ -176,11 +147,7 @@ public struct NotchOverlayView: View {
                 floatingHUDChrome
             }
         }
-        .animation(spring, value: islandMode)
-        .animation(spring, value: isExpanded)
-        .animation(lyricSpring, value: track.isPlaying)
-        .animation(lyricSpring, value: primaryLineIdentity)
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - Notch island (MacBook with camera housing)
@@ -194,8 +161,13 @@ public struct NotchOverlayView: View {
     }
 
     /// Lyric lip hanging under the camera housing (collapsed notch).
-    private var collapsedLyricLipHeight: CGFloat {
-        IslandVisualGeometry.collapsedLyricLipHeight
+    private var collapsedNotchLyricLayout: IslandVisualGeometry.CollapsedNotchLyricLayout {
+        IslandVisualGeometry.collapsedNotchLyricLayout(
+            text: isExpanded || isLoadingLyrics || isImportingLyrics ? nil : primaryText,
+            deviceNotch: deviceNotchSize,
+            islandExtraWidth: islandExtraWidth,
+            fontSize: appearance.fontSize
+        )
     }
 
     /// Floating Live Activity capsule height (non-notch only).
@@ -226,9 +198,7 @@ public struct NotchOverlayView: View {
                 islandExtraWidth: islandExtraWidth
             )
         }
-        let chrome: CGFloat = 30 + 10 + 10 + 20 + 28
-        let needed = collapsedTextSize.width + chrome + islandExtraWidth
-        return min(520, max(260, needed))
+        return IslandVisualGeometry.floatingCollapsedMaxWidth(islandExtraWidth: islandExtraWidth)
     }
 
     private var openedWidth: CGFloat {
@@ -238,72 +208,19 @@ public struct NotchOverlayView: View {
         )
     }
 
-    private var primaryLyricColor: Color {
-        lyricAccent ?? Color.white.opacity(0.96)
+    private func primaryLyric(_ text: String) -> Text {
+        var prefix: String?
+        if appearance.highlightsWords, !isLoadingLyrics, !isImportingLyrics,
+           let index = activeIndex, lines[index].hasWordTiming, text == primaryText {
+            prefix = lines[index].highlightedPrefix(at: position)
+        }
+        return appearance.theme.lyric(text, highlightedPrefix: prefix, ink: lyricAccent ?? appearance.theme.foreground)
     }
 
     // MARK: Collapsed typography
 
     private var collapsedBaseFontSize: CGFloat {
         max(11, min(15, CGFloat(appearance.fontSize) * 0.72))
-    }
-
-    private var collapsedFittedFontSize: CGFloat {
-        collapsedFit.fontSize
-    }
-
-    private var collapsedTextSize: CGSize {
-        collapsedFit.size
-    }
-
-    /// Lyric width budget — under the notch lip (not between art/EQ).
-    private var collapsedMaxTextWidth: CGFloat {
-        if isNotch {
-            return min(420, max(closedTotalWidth - 16, closedNotchWidth + 40))
-        }
-        return 320
-    }
-
-    private var collapsedFit: (fontSize: CGFloat, size: CGSize) {
-        let text = collapsedLabel
-        guard !text.isEmpty else {
-            return (collapsedBaseFontSize, .zero)
-        }
-        let maxTextWidth = collapsedMaxTextWidth
-        var fontSize = collapsedBaseFontSize
-        let minFont: CGFloat = 10
-
-        var size = measureCollapsedText(text, fontSize: fontSize, maxWidth: maxTextWidth, lines: 1)
-        while size.width > maxTextWidth, fontSize > minFont {
-            fontSize -= 0.5
-            size = measureCollapsedText(text, fontSize: fontSize, maxWidth: maxTextWidth, lines: 1)
-        }
-        size.width = min(maxTextWidth, size.width)
-        return (fontSize, size)
-    }
-
-    private func measureCollapsedText(
-        _ text: String,
-        fontSize: CGFloat,
-        maxWidth: CGFloat,
-        lines: Int
-    ) -> CGSize {
-        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font]
-        if lines <= 1 {
-            let rect = (text as NSString).boundingRect(
-                with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: fontSize * 2),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: attrs
-            )
-            return CGSize(width: ceil(rect.width), height: ceil(rect.height))
-        }
-        let rect = (text as NSString).boundingRect(
-            with: CGSize(width: maxWidth, height: fontSize * 3.2),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: attrs
-        )
-        return CGSize(width: ceil(min(maxWidth, rect.width)), height: ceil(rect.height))
     }
 
     private var topRadius: CGFloat { isExpanded ? 12 : 6 }
@@ -321,15 +238,17 @@ public struct NotchOverlayView: View {
     /// Must be tall enough — a too-small fixed height + `.clipped()` stacks lyrics on the progress bar.
     private var expandedBodyHeight: CGFloat {
         IslandVisualGeometry.expandedBodyHeight(
+            presentation: presentationStyle,
             showAdjacentLines: appearance.showAdjacentLines,
-            hasTranslation: hasVisibleTranslation,
+            hasTranslation: hasTranslationSpace,
             fontSize: appearance.fontSize,
-            showTimingControls: appearance.showTimingControls
+            showTimingControls: appearance.showTimingControls,
+            showsRecoveryActions: !recoveryActions.isEmpty
         )
     }
 
-    private var hasVisibleTranslation: Bool {
-        translationText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    private var hasTranslationSpace: Bool {
+        reservesTranslationSpace || translationText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
     /// Expanded notch uses Liquid Glass on the drop-down only.
@@ -338,10 +257,8 @@ public struct NotchOverlayView: View {
     }
 
     private var notchIslandChrome: some View {
-        ZStack(alignment: .top) {
-            // Continuous morph (reference recording style):
-            // one shell springs width/height; content fades via opacity + clipped height.
-            // No if/else insert/remove — that causes the janky cut in the old build.
+        let lyricLayout = collapsedNotchLyricLayout
+        return ZStack(alignment: .top) {
             VStack(spacing: 0) {
                 // Top band always present (wings ↔ quiet camera cap).
                 ZStack {
@@ -352,26 +269,29 @@ public struct NotchOverlayView: View {
                 }
                 .frame(height: closedNotchHeight)
 
-                // Collapsed lyric lip — height springs to 0 when expanding.
-                collapsedLyricLip
-                    .frame(height: isExpanded ? 0 : collapsedLyricLipHeight)
+                // Keep the collapsed lyric anchored just below the camera.
+                collapsedLyricLip(layout: lyricLayout)
+                    .frame(height: isExpanded ? 0 : lyricLayout.height)
                     .opacity(isExpanded ? 0 : 1)
+                    .accessibilityHidden(isExpanded)
                     .clipped()
 
-                // Expanded body — spring open; roomy height so lyrics never overlap scrubber.
+                // Expanded layout shares its dimensions with the AppKit hit area.
                 VStack(spacing: 0) {
-                    expandedTitleRow
+                    expandedHeader
                         .padding(.horizontal, 18)
                         .padding(.top, 10)
                     expandedContent
                 }
                 .frame(height: isExpanded ? expandedBodyHeight : 0, alignment: .top)
                 .opacity(isExpanded ? 1 : 0)
+                .accessibilityHidden(!isExpanded)
+                .allowsHitTesting(isExpanded)
                 .clipped()
             }
             .frame(width: islandWidth, alignment: .top)
             .padding(.horizontal, isExpanded ? 8 : 0)
-            .padding(.bottom, isExpanded ? 16 : 2)
+            .padding(.bottom, isExpanded ? 16 : IslandVisualGeometry.collapsedNotchBottomPadding)
             .modifier(SurfaceChrome(
                 shape: notchShape,
                 appearance: appearance,
@@ -381,9 +301,6 @@ public struct NotchOverlayView: View {
                 solidTopHeight: 0
             ))
             .contentShape(notchShape)
-            .animation(spring, value: isExpanded)
-            .animation(spring, value: islandWidth)
-            .animation(contentSpring, value: isExpanded)
             .animation(nil, value: appearance.liquidGlassOnNotch)
             .animation(nil, value: appearance.glassVariant)
         }
@@ -399,12 +316,13 @@ public struct NotchOverlayView: View {
                 isPlaying: track.isPlaying,
                 isActive: true,
                 compact: true,
-                isAnimating: isPresentationActive
+                isAnimating: isPresentationActive && !isExpanded
             )
+            .opacity(0.6)
             .frame(width: notchWingWidth, height: closedNotchHeight)
 
             // Physical camera zone only — solid black, not the wings.
-            Color.black
+            OverlayPalette.camera
                 .frame(maxWidth: .infinity)
                 .frame(minWidth: max(80, closedNotchWidth * 0.55))
                 .frame(height: closedNotchHeight)
@@ -417,24 +335,22 @@ public struct NotchOverlayView: View {
         }
     }
 
-    /// Single-line lyric hanging under the camera housing (not between the wings).
-    private var collapsedLyricLip: some View {
+    /// Lyric text hanging under the camera housing (not between the wings).
+    private func collapsedLyricLip(layout: IslandVisualGeometry.CollapsedNotchLyricLayout) -> some View {
         ZStack {
-            Text(collapsedLabel)
-                .font(.system(size: collapsedFittedFontSize, weight: .semibold))
-                .foregroundStyle(primaryLyricColor)
-                .lineLimit(1)
+            primaryLyric(collapsedLabel)
+                .font(.system(size: layout.fontSize, weight: .semibold))
+                .lineLimit(layout.lineCount)
                 .truncationMode(.tail)
-                .minimumScaleFactor(0.72)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
                 .id(collapsedLabel)
-                .transition(collapsedLineTransition)
+                .transition(lyricTransition)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, IslandVisualGeometry.collapsedNotchLyricHorizontalInset)
         .padding(.bottom, 4)
-        .animation(lyricSpring, value: collapsedLabel)
-        .animation(accentAnimation, value: lyricAccent != nil)
+        .animation(lyricFade, value: collapsedLabel)
+        .animation(lyricFade, value: lyricAccent != nil)
     }
 
     // MARK: - Floating HUD (no notch)
@@ -445,6 +361,9 @@ public struct NotchOverlayView: View {
         }
         return closedTotalWidth
     }
+
+    private static let floatingCardInset: CGFloat = 16
+    private var expandedContentInset: CGFloat { isNotch ? 18 : 10 }
 
     private var floatingHUDChrome: some View {
         VStack {
@@ -460,22 +379,24 @@ public struct NotchOverlayView: View {
     }
 
     private var floatingCard: some View {
-        // Continuous morph for floating too (same spring language as notch).
         VStack(spacing: 0) {
             mediaLiveActivityCapsule
                 .frame(height: isExpanded ? 0 : mediaCapsuleHeight)
                 .opacity(isExpanded ? 0 : 1)
+                .accessibilityHidden(isExpanded)
                 .clipped()
 
             VStack(spacing: 10) {
-                floatingExpandedHeader
+                expandedHeader
                 expandedContent
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Self.floatingCardInset)
             .padding(.vertical, isExpanded ? 14 : 0)
             // Match notch: keep room for adjacent lyrics + scrubber + transport.
             .frame(height: isExpanded ? expandedBodyHeight + 20 : 0, alignment: .top)
             .opacity(isExpanded ? 1 : 0)
+            .accessibilityHidden(!isExpanded)
+            .allowsHitTesting(isExpanded)
             .clipped()
         }
         .frame(width: floatingWidth)
@@ -486,32 +407,8 @@ public struct NotchOverlayView: View {
             solidTopHeight: 0
         ))
         .contentShape(floatingShape)
-        .animation(spring, value: isExpanded)
-        .animation(spring, value: floatingWidth)
         .animation(nil, value: appearance.liquidGlassOnFloating)
         .animation(nil, value: appearance.glassVariant)
-    }
-
-    private var floatingExpandedHeader: some View {
-        HStack(spacing: 10) {
-            albumArtView(size: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                if appearance.showTrackTitle {
-                    Text(track.displayTitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(1)
-                }
-                HStack(spacing: 6) {
-                    if let playerSource {
-                        sourceBadge(playerSource)
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-            Spacer(minLength: 4)
-            headerTrailingButtons
-        }
     }
 
     /// Floating collapsed row: [EQ] [lyric] [album art] (chrome is on the parent card).
@@ -526,18 +423,17 @@ public struct NotchOverlayView: View {
             .frame(width: 20, alignment: .leading)
 
             ZStack {
-                Text(collapsedLabel)
-                    .font(.system(size: collapsedFittedFontSize, weight: .semibold))
-                    .foregroundStyle(primaryLyricColor)
+                primaryLyric(collapsedLabel)
+                    .font(.system(size: collapsedBaseFontSize, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .minimumScaleFactor(0.75)
+                    .minimumScaleFactor(0.85)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
                     .id(collapsedLabel)
-                    .transition(collapsedLineTransition)
+                    .transition(lyricTransition)
             }
-            .animation(lyricSpring, value: collapsedLabel)
+            .animation(lyricFade, value: collapsedLabel)
 
             albumArtView(size: 30)
         }
@@ -551,42 +447,37 @@ public struct NotchOverlayView: View {
 
     /// Expanded-only: quiet strip under the physical camera (no important text).
     private var notchCapRow: some View {
-        HStack(spacing: 0) {
-            Color.clear
-                .frame(width: notchWingWidth, height: closedNotchHeight)
-
-            // Match housing width so liquid glass doesn’t show under the camera.
-            Color.black
-                .frame(maxWidth: .infinity)
-                .frame(height: closedNotchHeight)
-
-            Color.clear
-                .frame(width: notchWingWidth, height: closedNotchHeight)
-        }
+        OverlayPalette.camera
+            .frame(width: closedNotchWidth, height: closedNotchHeight)
+            .frame(maxWidth: .infinity)
+            .accessibilityHidden(true)
     }
 
     /// Fully visible below the camera housing when expanded.
-    private var expandedTitleRow: some View {
+    private var expandedHeader: some View {
         HStack(spacing: 10) {
-            albumArtView(size: 32)
+            albumArtView(size: isNotch ? 32 : 28)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 if appearance.showTrackTitle {
-                    Text(track.displayTitle)
+                    Text(track.name.isEmpty ? track.displayTitle : track.name)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(OverlayPalette.ink)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                HStack(spacing: 6) {
-                    if let playerSource {
-                        sourceBadge(playerSource)
+                    if !track.name.isEmpty, !track.artist.isEmpty {
+                        Text(track.artist)
+                            .font(.system(size: 11))
+                            .foregroundStyle(OverlayPalette.muted)
+                            .lineLimit(1)
                     }
+                }
+                if let playerSource, !appearance.showTrackTitle || track.artist.isEmpty {
+                    sourceBadge(playerSource)
                 }
             }
 
             Spacer(minLength: 4)
-
             headerTrailingButtons
         }
     }
@@ -594,19 +485,22 @@ public struct NotchOverlayView: View {
     @ViewBuilder
     private var headerTrailingButtons: some View {
         HStack(spacing: 4) {
-            Button {
-                onRefreshLyrics?()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.55))
-                    .frame(width: 26, height: 26)
-                    .background(Circle().fill(Color.white.opacity(0.08)))
-                    .contentShape(Circle())
+            if !recoveryActions.contains(.retry) {
+                Button {
+                    onRefreshLyrics?()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(OverlayPalette.muted)
+                        .frame(width: 26, height: 26)
+                        .background(Circle().fill(OverlayPalette.ink.opacity(0.08)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(OverlayButtonStyle())
+                .help(L10n.t("overlay.refresh_lyrics"))
+                .accessibilityLabel(L10n.t("overlay.refresh_lyrics"))
+                .disabled(isLoadingLyrics || isImportingLyrics)
             }
-            .buttonStyle(.plain)
-            .help(L10n.t("overlay.refresh_lyrics"))
-            .accessibilityLabel(L10n.t("overlay.refresh_lyrics"))
 
             if !expandLocked {
                 Button {
@@ -614,13 +508,14 @@ public struct NotchOverlayView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(OverlayPalette.ink.opacity(0.5))
                         .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.white.opacity(0.08)))
+                        .background(Circle().fill(OverlayPalette.ink.opacity(0.08)))
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(OverlayButtonStyle())
                 .help(L10n.t("overlay.collapse"))
+                .accessibilityLabel(L10n.t("overlay.collapse"))
             }
         }
     }
@@ -630,7 +525,7 @@ public struct NotchOverlayView: View {
         return ZStack {
             // Always paint a visible tile so the wing never looks empty.
             RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(Color.white.opacity(0.14))
+                .fill(OverlayPalette.ink.opacity(0.14))
 
             if let artwork {
                 Image(nsImage: artwork)
@@ -642,14 +537,14 @@ public struct NotchOverlayView: View {
             } else {
                 Image(systemName: "music.note")
                     .font(.system(size: size * 0.42, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(OverlayPalette.ink.opacity(0.75))
             }
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.7)
+                .strokeBorder(OverlayPalette.ink.opacity(0.28), lineWidth: 0.7)
         )
         // Force refresh when artwork arrives (NSImage identity can be sticky).
         .id(artwork.map { ObjectIdentifier($0) } ?? ObjectIdentifier(NSNull()))
@@ -658,13 +553,14 @@ public struct NotchOverlayView: View {
     private func sourceBadge(_ source: MusicPlayerSource) -> some View {
         Text(source.shortBadge)
             .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(.white.opacity(0.55))
+            .foregroundStyle(OverlayPalette.muted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Capsule().fill(Color.white.opacity(0.1)))
+            .background(Capsule().fill(OverlayPalette.ink.opacity(0.1)))
     }
 
     private var collapsedLabel: String {
+        if isImportingLyrics { return L10n.t("lrc_import.reading") }
         if isLoadingLyrics { return L10n.t("status.loading_lyrics") }
         if let primaryText { return primaryText }
         // Instrumental gap / empty LRC beat: keep the pill informative, not blank.
@@ -675,20 +571,14 @@ public struct NotchOverlayView: View {
             return L10n.t("lyrics.interlude_short")
         }
         if let statusMessage, !statusMessage.isEmpty { return statusMessage }
-        // Overlay only shows while playing; keep label quiet if content is mid-fetch.
+        if lyricsAvailability == .plain { return L10n.t("status.unsynced") }
+        if lyricsAvailability == .skipped, !recoveryActions.isEmpty { return L10n.t("status.not_found") }
         return "…"
     }
 
     private var expandedContent: some View {
         VStack(spacing: 10) {
-            lyricBlock
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(height: IslandVisualGeometry.expandedLyricHeight(
-                    showAdjacentLines: appearance.showAdjacentLines,
-                    hasTranslation: hasVisibleTranslation,
-                    fontSize: appearance.fontSize
-                ), alignment: .center)
-                .clipped()
+            lyricArea
 
             progressScrubber
                 .fixedSize(horizontal: false, vertical: true)
@@ -701,52 +591,96 @@ public struct NotchOverlayView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, isNotch ? 18 : 10)
+        .padding(.horizontal, expandedContentInset)
         .padding(.top, isNotch ? 10 : 8)
         .padding(.bottom, isNotch ? 10 : 8)
         .frame(maxWidth: .infinity)
     }
 
+    private var lyricArea: some View {
+        let lyricHeight = IslandVisualGeometry.expandedLyricHeight(
+            presentation: presentationStyle,
+            showAdjacentLines: appearance.showAdjacentLines,
+            hasTranslation: hasTranslationSpace,
+            fontSize: appearance.fontSize
+        )
+        let hasActions = !recoveryActions.isEmpty
+        return VStack(spacing: 10) {
+            lyricBlock
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: hasActions && primaryText == nil ? 0 : lyricHeight)
+            if hasActions {
+                recoveryBar
+            }
+        }
+        .frame(height: lyricHeight + (hasActions ? IslandVisualGeometry.recoveryActionsHeight : 0))
+        .clipped()
+    }
+
+    private func expandedPrimaryLyric(_ text: String) -> some View {
+        let fontSize = CGFloat(appearance.fontSize * 1.08)
+        let lineLimit = IslandVisualGeometry.expandedPrimaryLyricLineLimit(for: presentationStyle)
+        let cardWidth = isNotch ? openedWidth : floatingWidth - 2 * Self.floatingCardInset
+        let layout = isExpanded ? expandedLyricLayout.metrics(
+            for: text, fontSize: fontSize, width: cardWidth - 2 * expandedContentInset, lineLimit: lineLimit
+        ) : nil
+        return primaryLyric(text)
+            .font(.system(size: layout?.fontSize ?? fontSize, weight: .semibold))
+            .multilineTextAlignment(.center)
+            .lineLimit(lineLimit)
+            .truncationMode(.tail)
+            .frame(maxWidth: layout?.width ?? .infinity)
+            .frame(maxWidth: .infinity)
+    }
+
     @ViewBuilder
     private var lyricBlock: some View {
-        if let primaryText {
+        if isLoadingLyrics || isImportingLyrics {
+            VStack(spacing: 9) {
+                Capsule()
+                    .fill(OverlayPalette.control)
+                    .frame(width: 116, height: 5)
+                    .accessibilityHidden(true)
+                Text(L10n.t(isImportingLyrics ? "lrc_import.reading" : "status.loading_lyrics"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(OverlayPalette.secondary)
+            }
+            .frame(maxWidth: .infinity)
+        } else if let primaryText {
             VStack(spacing: 6) {
                 if appearance.showAdjacentLines {
                     adjacentLineView(text: adjacentText(offset: -1), identitySuffix: "prev")
                 }
 
-                // ZStack keeps insert/remove transitions overlapping for a crossfade slide.
                 ZStack {
-                    Text(primaryText)
-                        .font(.system(size: appearance.fontSize * 1.08, weight: .semibold))
-                        .foregroundStyle(primaryLyricColor)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.7)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity)
+                    expandedPrimaryLyric(primaryText)
                         .id(primaryLineIdentity)
-                        .transition(lyricLineTransition)
+                        .transition(lyricTransition)
                 }
-                // Fixed slot — no fixedSize(vertical:) which used to overflow into the scrubber.
-                .frame(minHeight: appearance.fontSize * 1.5, alignment: .center)
-                .animation(lyricSpring, value: primaryLineIdentity)
-                .animation(accentAnimation, value: lyricAccent != nil)
+                .frame(
+                    minHeight: IslandVisualGeometry.expandedPrimaryLyricHeight(
+                        presentation: presentationStyle, fontSize: appearance.fontSize
+                    ),
+                    alignment: hasTranslationSpace ? .bottom : .center
+                )
+                .animation(lyricFade, value: primaryLineIdentity)
 
-                if let translationText, !translationText.isEmpty {
-                    Text(translationText)
-                        .font(.system(size: max(11, appearance.fontSize * 0.72), weight: .regular))
-                        .foregroundStyle(.white.opacity(0.42))
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity)
-                        .id(translationText)
-                        .transition(
-                            reduceMotion
-                                ? .identity
-                                : .opacity.combined(with: .offset(y: 4))
-                        )
-                        .animation(lyricSpring, value: translationText)
+                if hasTranslationSpace {
+                    let translationFont = max(11, appearance.fontSize * 0.72)
+                    ZStack {
+                        if let translationText, !translationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(translationText)
+                                .font(.system(size: translationFont))
+                                .foregroundStyle(OverlayPalette.secondary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity)
+                                .id(translationText)
+                                .transition(lyricTransition)
+                        }
+                    }
+                    .frame(height: ceil(translationFont * 1.4) * 2, alignment: .top)
+                    .animation(lyricFade, value: translationText)
                 }
 
                 if appearance.showAdjacentLines {
@@ -754,45 +688,75 @@ public struct NotchOverlayView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .animation(lyricSpring, value: primaryLineIdentity)
-        } else if isLoadingLyrics {
-            VStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(L10n.t("status.loading_lyrics"))
-                    .font(.system(size: max(12, appearance.fontSize * 0.78), weight: .medium))
-                    .foregroundStyle(.white.opacity(0.55))
-            }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: appearance.showAdjacentLines ? 72 : 40)
         } else if isInstrumentalGap {
             // Calm interlude state — avoid a huge empty panel during 間奏.
             instrumentalGapBlock
-        } else if let statusMessage, !statusMessage.isEmpty {
-            Text(statusMessage)
+        } else if let status = statusMessage ?? (recoveryActions.isEmpty ? nil : L10n.t("status.not_found")) {
+            Text(status)
                 .font(.system(size: max(12, appearance.fontSize * 0.88), weight: .medium))
-                .foregroundStyle(.white.opacity(0.7))
+                .lineLimit(2)
+                .foregroundStyle(OverlayPalette.ink.opacity(0.7))
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
         } else {
             Text("…")
                 .font(.system(size: max(12, appearance.fontSize * 0.88), weight: .medium))
-                .foregroundStyle(.white.opacity(0.45))
+                .foregroundStyle(OverlayPalette.ink.opacity(0.45))
                 .frame(maxWidth: .infinity)
         }
     }
 
     /// Soft placeholder when LRC has no words at the current time (intro / 間奏 / outro).
+    private var recoveryBar: some View {
+        HStack(spacing: 8) {
+            if lyricsAvailability == .plain {
+                Text(L10n.t("status.unsynced"))
+                    .foregroundStyle(OverlayPalette.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            ForEach(Array(recoveryActions.enumerated()), id: \.element) { index, action in
+                let title = recoveryTitle(action)
+                Button {
+                    onRecoverLyrics?(action)
+                } label: {
+                    Text(title)
+                        .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .frame(minHeight: 30)
+                        .foregroundStyle(index == 0 && !isImportingLyrics ? OverlayPalette.camera : OverlayPalette.ink)
+                        .background(index == 0 && !isImportingLyrics ? appearance.theme.accent : OverlayPalette.control, in: Capsule())
+                        .frame(height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(OverlayButtonStyle())
+                .help(action == .importLRC && isImportingLyrics ? L10n.t("lrc_import.reading") : title)
+                .disabled(onRecoverLyrics == nil || isImportingLyrics)
+            }
+        }
+        .font(.system(size: 11, weight: .medium))
+        .frame(height: 34)
+    }
+
+    private func recoveryTitle(_ action: LyricsRecoveryAction) -> String {
+        switch action {
+        case .search: L10n.t("menu.search_lyrics")
+        case .retry: L10n.t("lyrics.guide.retry")
+        case .importLRC: L10n.t("button.import_lrc")
+        case .tapSync: L10n.t("button.tap_sync")
+        }
+    }
+
     private var instrumentalGapBlock: some View {
         VStack(spacing: 10) {
             Image(systemName: "music.quarternote.3")
                 .font(.system(size: max(22, appearance.fontSize * 1.35), weight: .semibold))
-                .foregroundStyle(.white.opacity(0.42))
-                .symbolEffect(.pulse, options: .repeating, isActive: track.isPlaying && isPresentationActive)
+                .foregroundStyle(OverlayPalette.muted)
+                .accessibilityHidden(true)
 
             Text(L10n.t("lyrics.interlude"))
                 .font(.system(size: max(15, appearance.fontSize * 0.95), weight: .semibold))
-                .foregroundStyle(.white.opacity(0.55))
+                .foregroundStyle(OverlayPalette.muted)
 
             if let next = upcomingNonEmptyLine {
                 Text(
@@ -803,7 +767,7 @@ public struct NotchOverlayView: View {
                     )
                 )
                     .font(.system(size: max(12, appearance.fontSize * 0.72), weight: .regular))
-                    .foregroundStyle(.white.opacity(0.34))
+                    .foregroundStyle(OverlayPalette.muted)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .multilineTextAlignment(.center)
@@ -836,7 +800,7 @@ public struct NotchOverlayView: View {
             if let syncStatusText, !syncStatusText.isEmpty {
                 Text(syncStatusText)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(OverlayPalette.ink.opacity(0.6))
                     .lineLimit(1)
             }
 
@@ -850,13 +814,13 @@ public struct NotchOverlayView: View {
                         .font(.system(size: 8, weight: .semibold))
                 }
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(appearance.showTimingControls ? 0.95 : 0.7))
+                .foregroundStyle(OverlayPalette.ink.opacity(appearance.showTimingControls ? 0.95 : 0.7))
                 .padding(.horizontal, 10)
                 .frame(height: 30)
-                .background(Capsule().fill(Color.white.opacity(appearance.showTimingControls ? 0.16 : 0.08)))
+                .background(Capsule().fill(OverlayPalette.ink.opacity(appearance.showTimingControls ? 0.16 : 0.08)))
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OverlayButtonStyle())
             .help(L10n.t("overlay.timing_controls_help"))
         }
         .frame(maxWidth: .infinity)
@@ -865,11 +829,13 @@ public struct NotchOverlayView: View {
     private var timingControls: some View {
         HStack(spacing: 10) {
             Button(L10n.t("button.offset_minus")) { onNudgeTrackOffset?(-0.5) }
+                .disabled(trackOffsetSeconds <= -6)
             Button(L10n.t("button.offset_plus")) { onNudgeTrackOffset?(0.5) }
+                .disabled(trackOffsetSeconds >= 6)
             Spacer(minLength: 4)
             Text(LyricTimingFormatter.description(seconds: trackOffsetSeconds))
                 .monospacedDigit()
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(OverlayPalette.ink.opacity(0.7))
                 .lineLimit(1)
             Button {
                 onResetTrackOffset?()
@@ -883,11 +849,13 @@ public struct NotchOverlayView: View {
             .accessibilityLabel(L10n.t("help.island_offset_reset"))
         }
         .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(.white.opacity(0.9))
-        .buttonStyle(.plain)
+        .foregroundStyle(OverlayPalette.ink.opacity(0.9))
+        .buttonStyle(OverlayButtonStyle())
+        .disabled(isLoadingLyrics || isImportingLyrics || lines.isEmpty
+            || (lyricsAvailability != .synced && lyricsAvailability != .plain))
         .padding(.horizontal, 10)
         .frame(height: 34)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.08)))
+        .background(RoundedRectangle(cornerRadius: 10).fill(OverlayPalette.ink.opacity(0.08)))
     }
 
     /// Interactive seek bar (drag or click) with time anchors on both ends.
@@ -898,13 +866,13 @@ public struct NotchOverlayView: View {
                 let fraction = displayFraction
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.white.opacity(0.12))
+                        .fill(OverlayPalette.ink.opacity(0.12))
                         .frame(height: 4)
                     Capsule()
-                        .fill(Color.white.opacity(isScrubbing ? 0.9 : 0.55))
+                        .fill(OverlayPalette.secondary.opacity(isScrubbing ? 0.9 : 0.55))
                         .frame(width: max(4, width * fraction), height: 4)
                     Circle()
-                        .fill(Color.white.opacity(isScrubbing ? 1 : 0.85))
+                        .fill(appearance.theme.accent)
                         .frame(width: isScrubbing ? 10 : 8, height: isScrubbing ? 10 : 8)
                         .offset(x: max(0, width * fraction - (isScrubbing ? 5 : 4)))
                 }
@@ -913,13 +881,13 @@ public struct NotchOverlayView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            guard track.duration != nil, (track.duration ?? 0) > 0 else { return }
+                            guard canSeek else { return }
                             isScrubbing = true
                             let f = min(1, max(0, value.location.x / width))
                             scrubFraction = f
                         }
                         .onEnded { value in
-                            guard let duration = track.duration, duration > 0 else {
+                            guard canSeek, let duration = track.duration else {
                                 isScrubbing = false
                                 scrubFraction = nil
                                 return
@@ -942,23 +910,52 @@ public struct NotchOverlayView: View {
                 Text(formatTime(track.duration))
             }
             .font(.system(size: 10, weight: .medium).monospacedDigit())
-            .foregroundStyle(.white.opacity(0.42))
+            .foregroundStyle(OverlayPalette.muted)
         }
+        .focusable(canSeek)
+        .onMoveCommand { direction in
+            switch direction {
+            case .left: adjustPlayback(by: -5)
+            case .right: adjustPlayback(by: 5)
+            default: break
+            }
+        }
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(L10n.t("overlay.progress"))
         .accessibilityValue(progressLabel)
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: adjustPlayback(by: 5)
+            case .decrement: adjustPlayback(by: -5)
+            @unknown default: break
+            }
+        }
+    }
+
+    private var canSeek: Bool {
+        onSeek != nil && (track.duration ?? 0) > 0
+    }
+
+    private func adjustPlayback(by seconds: TimeInterval) {
+        guard let duration = track.duration, duration > 0 else { return }
+        onSeek?(min(duration, max(0, displayPosition + seconds)))
     }
 
     private var displayFraction: Double {
         if let scrubFraction { return scrubFraction }
         guard let duration = track.duration, duration > 0 else { return 0 }
-        return min(1, max(0, position / duration))
+        return min(1, max(0, playbackPosition / duration))
     }
 
     private var displayPosition: TimeInterval {
         if let scrubFraction, let duration = track.duration {
             return duration * scrubFraction
         }
-        return position
+        return playbackPosition
+    }
+
+    var playbackPosition: TimeInterval {
+        track.position ?? position
     }
 
     private func transportButton(
@@ -970,12 +967,12 @@ public struct NotchOverlayView: View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: emphasized ? 14 : 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(emphasized ? 0.95 : 0.72))
+                .foregroundStyle(OverlayPalette.ink.opacity(emphasized ? 0.95 : 0.72))
                 .frame(width: emphasized ? 34 : 30, height: emphasized ? 34 : 30)
-                .background(Circle().fill(Color.white.opacity(emphasized ? 0.14 : 0.07)))
+                .background(Circle().fill(OverlayPalette.ink.opacity(emphasized ? 0.14 : 0.07)))
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(OverlayButtonStyle())
         .help(label)
         .accessibilityLabel(label)
     }
@@ -1017,17 +1014,17 @@ public struct NotchOverlayView: View {
         ZStack {
             Text(display)
                 .font(.system(size: appearance.fontSize * 0.68, weight: .regular))
-                .foregroundStyle(.white.opacity(text == nil ? 0 : 0.32))
+                .foregroundStyle(OverlayPalette.muted.opacity(text == nil ? 0 : 1))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
                 .id("\(identitySuffix)|\(display)")
-                .transition(adjacentLineTransition)
+                .transition(lyricTransition)
         }
         // Reserve a line so layout doesn’t jump when prev/next is missing.
         .frame(height: appearance.fontSize * 0.9)
-        .animation(lyricSpring, value: display)
+        .animation(lyricFade, value: display)
     }
 
     /// True when we have a timed lyric track but nothing to sing right now

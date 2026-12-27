@@ -57,6 +57,7 @@ struct TapSyncView: View {
 
     @ViewBuilder
     private func editor(_ project: TapSyncProject) -> some View {
+        let isComplete = project.nextUnanchoredLineIndex() == nil
         TimelineView(.periodic(from: .now, by: 0.1)) { _ in
             HStack(spacing: 12) {
                 Text(formatTime(model.tapSyncPlaybackPosition))
@@ -91,6 +92,18 @@ struct TapSyncView: View {
         .padding(12)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
 
+        actionStyle(primary: !isComplete) {
+            Button {
+                model.recordTapSyncAnchorNow()
+            } label: {
+                Label(L10n.t("tap_sync.mark_now"), systemImage: "hand.tap.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .controlSize(.large)
+            .keyboardShortcut(" ", modifiers: [])
+            .disabled(model.tapSyncSelectedLineText == nil)
+        }
+
         HStack(spacing: 8) {
             Button(L10n.t("tap_sync.seek_start")) {
                 model.tapSyncSeekToStart()
@@ -113,18 +126,6 @@ struct TapSyncView: View {
             }
         }
         .buttonStyle(.bordered)
-
-        Button {
-            model.recordTapSyncAnchorNow()
-        } label: {
-            Label(L10n.t("tap_sync.mark_now"), systemImage: "hand.tap.fill")
-                .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
-        .keyboardShortcut(" ", modifiers: [])
-        .disabled(model.tapSyncSelectedLineText == nil)
-
         Text(L10n.t("tap_sync.help"))
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -165,6 +166,7 @@ struct TapSyncView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(trimmed.isEmpty)
+                .accessibilityAddTraits(model.tapSyncSelectedLineIndex == index ? .isSelected : [])
                 .listRowBackground(
                     model.tapSyncSelectedLineIndex == index
                         ? Color.accentColor.opacity(0.12)
@@ -187,13 +189,23 @@ struct TapSyncView: View {
 
             Spacer()
 
-            Button(L10n.t("tap_sync.save_timeline")) {
-                model.finishTapSync()
+            actionStyle(primary: isComplete) {
+                Button(L10n.t("tap_sync.save_timeline")) {
+                    model.finishTapSync()
+                }
+                .disabled(project.anchors.isEmpty)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(project.anchors.isEmpty)
         }
         .buttonStyle(.bordered)
+    }
+
+    @ViewBuilder
+    private func actionStyle<Content: View>(primary: Bool, @ViewBuilder content: () -> Content) -> some View {
+        if primary {
+            content().buttonStyle(.borderedProminent)
+        } else {
+            content().buttonStyle(.bordered)
+        }
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {

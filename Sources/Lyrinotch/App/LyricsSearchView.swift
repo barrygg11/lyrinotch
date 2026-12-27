@@ -2,6 +2,7 @@ import SwiftUI
 import LyrinotchCore
 
 /// Manual provider-aware search — pick a better lyrics match for the current track.
+@MainActor
 struct LyricsSearchView: View {
     @Bindable var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -10,12 +11,27 @@ struct LyricsSearchView: View {
     var body: some View {
         @Bindable var search = model.lyricsSearch
         VStack(alignment: .leading, spacing: 12) {
-            Text(L10n.t("search.title"))
-                .font(.title2.weight(.semibold))
-
-            Text(L10n.t("search.help"))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.menuTrackTitle).font(.headline).lineLimit(1)
+                    if search.targetTrackKey != nil {
+                        Text(model.isFetchingLyrics ? L10n.t("status.loading_lyrics") : model.menuLyricsLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                if let version = search.previousVersion {
+                    Button {
+                        if model.restorePreviousLyrics() { dismiss() }
+                    } label: {
+                        Label(restoreTitle(version), systemImage: "arrow.uturn.backward")
+                    }
+                    .help(L10n.t("search.restore_help"))
+                    .disabled(model.isFetchingLyrics || model.isImportingLocalLRC)
+                }
+            }
 
             HStack {
                 TextField(L10n.t("search.placeholder"), text: $search.query)
@@ -43,11 +59,15 @@ struct LyricsSearchView: View {
 
             HStack {
                 Button(L10n.t("search.use_automatic")) {
-                    model.useAutomaticLyrics()
-                    dismiss()
+                    if model.useAutomaticLyrics() { dismiss() }
                 }
-                .disabled(search.targetTrackKey == nil)
+                .disabled(search.targetTrackKey == nil || model.isImportingLocalLRC || model.isFetchingLyrics)
                 Spacer()
+                if model.lyrics.source == TapSyncProject.outputSource {
+                    Text(L10n.t("search.backup_hint"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Button(L10n.t("search.close")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(L10n.t("search.apply")) {
@@ -56,7 +76,8 @@ struct LyricsSearchView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(search.selectedHit == nil || search.isSearching || search.targetTrackKey == nil)
+                .disabled(search.selectedHit == nil || search.isSearching || search.targetTrackKey == nil
+                          || model.isImportingLocalLRC || model.isFetchingLyrics)
             }
         }
         .padding(16)
@@ -66,6 +87,13 @@ struct LyricsSearchView: View {
             model.stopLyricsSearch()
             UtilityWindowActivation.restoreAccessoryModeIfNeeded()
         }
+    }
+
+    private func restoreTitle(_ version: LyricsHistoryStore.Version) -> String {
+        if let count = version.project?.anchors.count, count > 0 {
+            return L10n.t("search.restore_taps", count)
+        }
+        return L10n.t("search.restore")
     }
 
     private var filterControls: some View {
@@ -112,9 +140,31 @@ struct LyricsSearchView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(hit.trackName)
                         .font(.body.weight(.medium))
-                    Text(hit.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if !hit.artistName.isEmpty {
+                        Text(hit.artistName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(L10n.t(hit.previewKindKey))
+                        .font(.caption.weight(.medium))
+                    HStack(spacing: 8) {
+                        Text(hit.sourceLabel).foregroundStyle(.secondary)
+                        if hit.isCurrentVersion(of: model.lyrics) {
+                            Label(L10n.t("search.current"), systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.tint)
+                        }
+                    }
+                    .font(.caption)
+                    if search.recommendationID == hit.id {
+                        Label(L10n.t("search.recommended"), systemImage: "star.fill")
+                            .font(.caption.weight(.medium))
+                            .help(L10n.t("search.recommended_help"))
+                    }
+                    if let delta = hit.durationDifference(from: model.nowPlaying.track.duration) {
+                        Text(L10n.t("search.duration_difference", delta))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -124,9 +174,18 @@ struct LyricsSearchView: View {
             .accessibilityLabel(L10n.t("search.results"))
             Divider()
             if let hit = search.selectedHit {
-                LyricsSearchPreviewView(hit: hit, trackDuration: model.nowPlaying.track.duration)
-                    .id(hit.id)
-                    .padding(.leading, 16)
+                LyricsSearchPreviewView(
+                    hit: hit,
+                    trackDuration: model.nowPlaying.track.duration,
+                    timeline: search.previewTimeline,
+                    playbackClock: model.lyricsSearchPreviewClock,
+                    followsPlayback: Binding(
+                        get: { search.followsPlayback },
+                        set: { search.setFollowsPlayback($0) }
+                    )
+                )
+                .id(hit.id)
+                .padding(.leading, 16)
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "text.alignleft")
@@ -216,40 +275,76 @@ struct LyricsSearchView: View {
 
 /// Uses the search result's existing snapshot: previewing makes no network
 /// request and cannot pin lyrics, reset an offset, or start calibration.
+@MainActor
 struct LyricsSearchPreviewView: View {
     let hit: LyricsSearchHit
     let trackDuration: TimeInterval?
+    var timeline: LyricsSearchPreviewTimeline? = nil
+    var playbackClock: PlaybackClock? = nil
+    var followsPlayback: Binding<Bool> = .constant(false)
+    @State private var step: LyricsSearchPreviewTimeline.Step? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var followingClock: PlaybackClock? {
+        guard timeline != nil, followsPlayback.wrappedValue else { return nil }
+        return playbackClock
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(hit.trackName).font(.title3.weight(.semibold)).textSelection(.enabled)
-            Text(hit.subtitle).font(.caption).foregroundStyle(.secondary)
-            Text(L10n.t(previewKindKey))
-                .font(.caption.weight(.medium))
-            if let delta = durationDifference {
-                Text(L10n.t("search.duration_difference", delta))
-                    .font(.caption)
-                    .foregroundStyle(abs(delta) > 5 ? Color.orange : Color.secondary)
+            Text([hit.artistName, hit.albumName ?? ""].filter { !$0.isEmpty }.joined(separator: " / "))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(hit.sourceLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                Text(L10n.t(hit.previewKindKey))
+                    .font(.caption.weight(.medium))
+                Spacer()
+                if timeline != nil, playbackClock != nil {
+                    Toggle(L10n.t("search.follow_playback"), isOn: followsPlayback)
+                        .toggleStyle(.checkbox)
+                        .help(L10n.t("search.follow_playback_help"))
+                }
+            }
+            if durationDifference != nil || followingClock != nil {
+                HStack {
+                    if let delta = durationDifference {
+                        Text(L10n.t("search.duration_difference", delta))
+                            .foregroundStyle(abs(delta) > 5 ? Color.orange : Color.secondary)
+                    }
+                    Spacer()
+                    if let clock = followingClock {
+                        Label(L10n.t(clock.isPlaying ? "playback.playing" : "playback.paused"),
+                              systemImage: clock.isPlaying ? "play.fill" : "pause.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption)
             }
             Divider()
+            lyricsBody
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var lyricsBody: some View {
+        ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     if hit.snapshot.availability == .synced, !hit.snapshot.lines.isEmpty {
-                        ForEach(Array(hit.snapshot.lines.enumerated()), id: \.offset) { _, line in
-                            HStack(alignment: .top, spacing: 12) {
-                                Text(line.timeString)
-                                    .monospacedDigit()
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 44, alignment: .leading)
-                                Text(line.text.isEmpty ? "—" : line.text)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
+                        ForEach(hit.snapshot.lines.indices, id: \.self) { index in
+                            timedRow(hit.snapshot.lines[index], active: followingClock != nil && step?.activeIndex == index)
+                                .id(index)
                         }
                     } else if !hit.snapshot.plainLines.isEmpty {
-                        ForEach(Array(hit.snapshot.plainLines.enumerated()), id: \.offset) { _, text in
+                        ForEach(hit.snapshot.plainLines.indices, id: \.self) { index in
+                            let text = hit.snapshot.plainLines[index]
                             Text(text.isEmpty ? " " : text)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 4)
                         }
                     } else {
                         Text(L10n.t("search.preview_empty")).foregroundStyle(.secondary)
@@ -258,20 +353,67 @@ struct LyricsSearchPreviewView: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .task(id: followingClock) { await follow(followingClock) }
+            .onChange(of: step?.scrollTarget) { previous, target in
+                guard let target, followingClock != nil else { return }
+                if let previous, target == previous + 1, !reduceMotion {
+                    withAnimation(.easeInOut(duration: 0.18)) { proxy.scrollTo(target, anchor: .center) }
+                } else {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func timedRow(_ line: LyricLine, active: Bool) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(line.timeString)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                .frame(width: 44, alignment: .leading)
+            Text(line.text.isEmpty ? "—" : line.text)
+                .fontWeight(active ? .semibold : .regular)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(active ? Color.accentColor.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    /// New clock samples (pause, resume, seek) replace this task. Between
+    /// samples only wake at a lyric boundary, never on a repeating timer.
+    private func follow(_ clock: PlaybackClock?) async {
+        guard let clock, let timeline else {
+            step = nil
+            return
+        }
+        while !Task.isCancelled {
+            let next = timeline.step(for: clock)
+            if step == nil || step?.activeIndex != next.activeIndex { step = next }
+            guard let delay = next.nextDelay else { return }
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+        }
     }
 
     var durationDifference: Double? {
+        hit.durationDifference(from: trackDuration)
+    }
+}
+
+private extension LyricsSearchHit {
+    func durationDifference(from trackDuration: Double?) -> Double? {
         guard let current = trackDuration.flatMap(LyricsInputLimits.validDuration),
-              let candidate = hit.duration.flatMap(LyricsInputLimits.validDuration)
+              let candidate = duration.flatMap(LyricsInputLimits.validDuration)
         else { return nil }
         return candidate - current
     }
 
-    private var previewKindKey: String {
-        switch hit.snapshot.availability {
-        case .synced: return "search.timed"
+    var previewKindKey: String {
+        switch snapshot.availability {
+        case .synced: return snapshot.hasWordTiming ? "search.timed_words" : "search.timed"
         case .instrumental: return "lyrics.instrumental"
         default: return "search.untimed"
         }

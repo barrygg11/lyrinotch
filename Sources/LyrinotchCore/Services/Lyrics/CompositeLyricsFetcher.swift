@@ -249,15 +249,9 @@ public struct CompositeLyricsFetcher: LyricsFetching {
             return TrackQueryNormalizer.looksJapanese(body) ? 10 : -8
         }
         let metadataIsEastAsian = TrackQueryNormalizer.containsCJKIdeograph(metadata)
-            || containsHangul(metadata)
+            || TrackQueryNormalizer.containsHangul(metadata)
         guard metadataIsEastAsian else { return 0 }
-        return TrackQueryNormalizer.containsCJKIdeograph(body) || containsHangul(body) ? 8 : -5
-    }
-
-    private func containsHangul(_ value: String) -> Bool {
-        value.unicodeScalars.contains { scalar in
-            (0xAC00...0xD7AF).contains(Int(scalar.value))
-        }
+        return TrackQueryNormalizer.containsCJKIdeograph(body) || TrackQueryNormalizer.containsHangul(body) ? 8 : -5
     }
 
     private func parseMatchedIdentity(_ detail: String?) -> (artist: String, title: String)? {

@@ -16,11 +16,33 @@ private final class ArtworkURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var statusCode = 200
     nonisolated(unsafe) static var mimeType = "image/png"
     nonisolated(unsafe) static var data = Data()
+    nonisolated(unsafe) static var redirectLocation: String?
+    nonisolated(unsafe) static var requestedURLs: [URL] = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if let url = request.url {
+            Self.requestedURLs.append(url)
+        }
+        if let location = Self.redirectLocation,
+           let target = URL(string: location),
+           request.url != target
+        {
+            let redirect = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 302,
+                httpVersion: nil,
+                headerFields: ["Location": location]
+            )!
+            client?.urlProtocol(
+                self,
+                wasRedirectedTo: URLRequest(url: target),
+                redirectResponse: redirect
+            )
+            return
+        }
         let response = HTTPURLResponse(
             url: request.url!,
             statusCode: Self.statusCode,
@@ -44,25 +66,92 @@ final class ArtworkServiceTests: XCTestCase {
         ArtworkURLProtocol.statusCode = 200
         ArtworkURLProtocol.mimeType = "image/png"
         ArtworkURLProtocol.data = Self.onePixelPNG
+        ArtworkURLProtocol.redirectLocation = nil
+        ArtworkURLProtocol.requestedURLs = []
     }
 
     @MainActor
     func testRejectsNonHTTPSArtworkURLBeforeNetworkRequest() async {
         let service = ArtworkService(
-            executor: ArtworkURLExecutor(output: "http://example.test/art.png"),
+            executor: ArtworkURLExecutor(output: "http://i.scdn.co/image/art.png"),
             session: makeSession()
         )
 
         let image = await service.image(for: makeTrack(), source: .spotify)
 
         XCTAssertNil(image)
+        XCTAssertTrue(ArtworkURLProtocol.requestedURLs.isEmpty)
+    }
+
+    @MainActor
+    func testRejectsUntrustedArtworkHostsAuthorityAndPortsBeforeNetworkRequest() async {
+        let untrustedURLs = [
+            "https://example.test/art.png",
+            "https://127.0.0.1/art.png",
+            "https://localhost/art.png",
+            "https://evil.scdn.co.attacker.test/art.png",
+            "https://evilscdn.co/art.png",
+            "https://user:pass@i.scdn.co/image/art.png",
+            "https://i.scdn.co:8443/image/art.png"
+        ]
+        for (index, raw) in untrustedURLs.enumerated() {
+            let service = ArtworkService(
+                executor: ArtworkURLExecutor(output: raw),
+                session: makeSession()
+            )
+            let image = await service.image(for: makeTrack(id: "untrusted-\(index)"), source: .spotify)
+            XCTAssertNil(image, "Expected rejection for \(raw)")
+        }
+        XCTAssertTrue(ArtworkURLProtocol.requestedURLs.isEmpty)
+    }
+
+    func testAcceptsSpotifyArtworkCDNSubdomains() throws {
+        for raw in [
+            "https://i.scdn.co/image/abc123",
+            "https://mosaic.scdn.co/640/abc123",
+            "https://image-cdn-ak.spotifycdn.com/image/abc123",
+            "https://i.scdn.co:443/image/abc123"
+        ] {
+            XCTAssertTrue(ArtworkService.isTrustedSpotifyArtworkURL(try XCTUnwrap(URL(string: raw))), raw)
+        }
+    }
+
+    @MainActor
+    func testRejectsArtworkRedirectToUntrustedHost() async {
+        ArtworkURLProtocol.redirectLocation = "https://evil.example/art.png"
+        let service = ArtworkService(
+            executor: ArtworkURLExecutor(output: "https://i.scdn.co/image/art.png"),
+            session: makeSession()
+        )
+
+        let image = await service.image(for: makeTrack(id: "redirect-untrusted"), source: .spotify)
+
+        XCTAssertNil(image)
+        XCTAssertEqual(ArtworkURLProtocol.requestedURLs.map(\.absoluteString), ["https://i.scdn.co/image/art.png"])
+    }
+
+    @MainActor
+    func testAllowsArtworkRedirectBetweenTrustedSpotifyCDNHosts() async {
+        ArtworkURLProtocol.redirectLocation = "https://image-cdn-ak.spotifycdn.com/image/art.png"
+        let service = ArtworkService(
+            executor: ArtworkURLExecutor(output: "https://i.scdn.co/image/art.png"),
+            session: makeSession()
+        )
+
+        let image = await service.image(for: makeTrack(id: "redirect-trusted"), source: .spotify)
+
+        XCTAssertNotNil(image)
+        XCTAssertEqual(
+            ArtworkURLProtocol.requestedURLs.map(\.absoluteString),
+            ["https://i.scdn.co/image/art.png", "https://image-cdn-ak.spotifycdn.com/image/art.png"]
+        )
     }
 
     @MainActor
     func testRejectsNonImageAndOversizedArtworkResponses() async {
         ArtworkURLProtocol.mimeType = "text/html"
         var service = ArtworkService(
-            executor: ArtworkURLExecutor(output: "https://example.test/art.png"),
+            executor: ArtworkURLExecutor(output: "https://i.scdn.co/image/art.png"),
             session: makeSession()
         )
         let wrongType = await service.image(
@@ -74,7 +163,7 @@ final class ArtworkServiceTests: XCTestCase {
         ArtworkURLProtocol.mimeType = "image/png"
         ArtworkURLProtocol.data = Data(repeating: 0, count: 128)
         service = ArtworkService(
-            executor: ArtworkURLExecutor(output: "https://example.test/art.png"),
+            executor: ArtworkURLExecutor(output: "https://i.scdn.co/image/art.png"),
             session: makeSession(),
             maximumArtworkBytes: 64
         )
@@ -88,7 +177,7 @@ final class ArtworkServiceTests: XCTestCase {
     @MainActor
     func testAcceptsSmallHTTPSImage() async {
         let service = ArtworkService(
-            executor: ArtworkURLExecutor(output: "https://example.test/art.png"),
+            executor: ArtworkURLExecutor(output: "https://i.scdn.co/image/art.png"),
             session: makeSession()
         )
 
@@ -100,7 +189,7 @@ final class ArtworkServiceTests: XCTestCase {
     func testRejectsImageWhoseDecodedPixelCountExceedsLimit() async {
         ArtworkURLProtocol.data = Self.twoByTwoPNG
         let service = ArtworkService(
-            executor: ArtworkURLExecutor(output: "https://example.test/art.png"),
+            executor: ArtworkURLExecutor(output: "https://i.scdn.co/image/art.png"),
             session: makeSession(),
             maximumArtworkPixels: 3
         )
@@ -172,7 +261,7 @@ final class ArtworkServiceTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         ArtworkURLProtocol.mimeType = "image/gif"
         ArtworkURLProtocol.data = data as Data
-        let service = ArtworkService(executor: ArtworkURLExecutor(output: "https://example.test/art.gif"), session: makeSession())
+        let service = ArtworkService(executor: ArtworkURLExecutor(output: "https://i.scdn.co/image/art.gif"), session: makeSession())
         let image = await service.image(for: makeTrack(), source: .spotify)
         XCTAssertNil(image)
     }
@@ -189,6 +278,96 @@ final class ArtworkServiceTests: XCTestCase {
         let image = await service.image(for: makeTrack(source: .appleMusic), source: .appleMusic)
         XCTAssertNil(image)
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @MainActor
+    func testCacheEvictsLeastRecentlyUsedArtwork() async {
+        let executor = CountingArtworkExecutor()
+        let service = ArtworkService(executor: executor, session: makeSession(), maximumCacheEntries: 2)
+        for id in ["a", "b", "a", "c", "a", "b"] {
+            let image = await service.image(for: makeTrack(id: id), source: .spotify)
+            XCTAssertNotNil(image)
+        }
+        let count = await executor.count
+        XCTAssertEqual(count, 4, "Recently accessed artwork must survive eviction")
+    }
+
+    @MainActor
+    func testArtworkCacheAlsoEnforcesTotalByteBudget() async {
+        let executor = CountingArtworkExecutor()
+        let service = ArtworkService(
+            executor: executor, session: makeSession(), maximumCacheEntries: 10,
+            maximumCacheBytes: Self.onePixelPNG.count * 2
+        )
+        for id in ["a", "b", "a", "c", "a", "b"] {
+            _ = await service.image(for: makeTrack(id: id), source: .spotify)
+        }
+        let count = await executor.count
+        XCTAssertEqual(count, 4)
+    }
+
+    @MainActor
+    func testArtworkLargerThanCacheBudgetStillDisplaysWithoutBeingCached() async {
+        let executor = CountingArtworkExecutor()
+        let service = ArtworkService(
+            executor: executor, session: makeSession(), maximumCacheBytes: Self.onePixelPNG.count - 1
+        )
+        for _ in 0..<2 {
+            let image = await service.image(for: makeTrack(), source: .spotify)
+            XCTAssertNotNil(image)
+        }
+        let count = await executor.count
+        XCTAssertEqual(count, 2)
+    }
+
+    @MainActor
+    func testAlreadyCancelledRequestDoesNotStartArtworkFetch() async {
+        let executor = CountingArtworkExecutor()
+        let service = ArtworkService(executor: executor, session: makeSession())
+        let track = makeTrack()
+        let task = Task { await service.image(for: track, source: .spotify) }
+        task.cancel()
+        let image = await task.value
+        XCTAssertNil(image)
+        let count = await executor.count
+        XCTAssertEqual(count, 0)
+    }
+
+    @MainActor
+    func testConcurrentRequestsShareArtworkDownload() async {
+        let executor = CountingArtworkExecutor(suspendFirst: true)
+        let service = ArtworkService(executor: executor, session: makeSession())
+        let track = makeTrack()
+        let first = Task { await service.image(for: track, source: .spotify) }
+        await executor.waitUntilSuspended()
+        let second = Task { await service.image(for: track, source: .spotify) }
+        for _ in 0..<100 { await Task.yield() }
+        await executor.resume()
+        let firstImage = await first.value
+        let secondImage = await second.value
+        XCTAssertNotNil(firstImage)
+        XCTAssertNotNil(secondImage)
+        let count = await executor.count
+        XCTAssertEqual(count, 1)
+    }
+
+    @MainActor
+    func testClearCacheDiscardsPendingArtworkAndAllowsReplacement() async {
+        let executor = CountingArtworkExecutor(suspendFirst: true)
+        let service = ArtworkService(executor: executor, session: makeSession())
+        let track = makeTrack()
+        let first = Task { await service.image(for: track, source: .spotify) }
+        await executor.waitUntilSuspended()
+        await service.clearCache()
+        let replacement = await service.image(for: track, source: .spotify)
+        XCTAssertNotNil(replacement)
+        await executor.resume()
+        let oldImage = await first.value
+        XCTAssertNil(oldImage)
+        let cached = await service.image(for: track, source: .spotify)
+        XCTAssertNotNil(cached)
+        let count = await executor.count
+        XCTAssertEqual(count, 2)
     }
 
     private func makeSession() -> URLSession {
@@ -232,4 +411,29 @@ final class ArtworkServiceTests: XCTestCase {
         )!
         return bitmap.representation(using: .png, properties: [:])!
     }()
+}
+
+private actor CountingArtworkExecutor: AppleScriptExecuting {
+    private(set) var count = 0
+    private let suspendFirst: Bool
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    init(suspendFirst: Bool = false) { self.suspendFirst = suspendFirst }
+
+    func run(script: String) async throws -> String {
+        count += 1
+        if suspendFirst, count == 1 {
+            await withCheckedContinuation { continuation = $0 }
+        }
+        return "https://i.scdn.co/image/art.png"
+    }
+
+    func waitUntilSuspended() async {
+        while continuation == nil { await Task.yield() }
+    }
+
+    func resume() {
+        continuation?.resume()
+        continuation = nil
+    }
 }

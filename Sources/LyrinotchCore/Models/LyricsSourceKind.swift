@@ -104,9 +104,7 @@ public enum LyricsSourcePreference: String, Codable, Sendable, CaseIterable, Equ
         let metadata = "\(track.artist) \(track.name)"
         let isEastAsian = TrackQueryNormalizer.looksJapanese(metadata)
             || TrackQueryNormalizer.containsCJKIdeograph(metadata)
-            || metadata.unicodeScalars.contains { scalar in
-                (0xAC00...0xD7AF).contains(Int(scalar.value))
-            }
+            || TrackQueryNormalizer.containsHangul(metadata)
 
         var result: [LyricsSourceKind] = []
         if playerSource == .appleMusic {

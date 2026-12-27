@@ -57,19 +57,28 @@ struct AboutView: View {
                         .multilineTextAlignment(.center)
                 }
 
-                Button {
-                    _ = AppInfo.copyDiagnosticsToPasteboard()
-                    didCopyDiagnostics = true
-                } label: {
-                    Label(
-                        didCopyDiagnostics
-                            ? L10n.t("about.copy_diagnostics_done")
-                            : L10n.t("about.copy_diagnostics"),
-                        systemImage: "doc.on.clipboard"
-                    )
-                    .frame(maxWidth: .infinity)
+                VStack(spacing: 6) {
+                    Button {
+                        didCopyDiagnostics = AppInfo.copyDiagnosticsToPasteboard()
+                    } label: {
+                        Label(
+                            L10n.t(didCopyDiagnostics ? "about.copy_diagnostics_done" : "about.copy_diagnostics"),
+                            systemImage: didCopyDiagnostics ? "checkmark" : "doc.on.clipboard"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .task(id: didCopyDiagnostics) {
+                        guard didCopyDiagnostics else { return }
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        didCopyDiagnostics = false
+                    }
+                    Text(L10n.t("about.copy_diagnostics_help"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(.bordered)
 
                 Text(AppInfo.copyrightLine)
                     .font(.caption2)
@@ -92,7 +101,8 @@ struct AboutView: View {
             .padding(.horizontal, 28)
             .padding(.bottom, 24)
         }
-        .frame(width: 340, height: AppInfo.hasAnySupportLink ? 480 : 460)
+        .frame(width: 340)
+        .fixedSize(horizontal: false, vertical: true)
         .background(.background)
         .id(L10n.current)
     }

@@ -51,6 +51,42 @@ public enum ReleaseUpdatePolicy {
             || (parts.count >= 5 && parts[3] == "tag")
     }
 
+    public static func isTrustedGitHubAPIURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "api.github.com",
+              components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443
+        else { return false }
+        return true
+    }
+
+    /// Allows the initial repository release-asset URL plus GitHub's signed
+    /// object-storage CDN hosts used for release-asset download redirects.
+    public static func isTrustedGitHubAssetDownloadRedirectURL(
+        _ url: URL,
+        repositoryPath: String
+    ) -> Bool {
+        if isTrustedGitHubReleaseAssetURL(url, repositoryPath: repositoryPath) {
+            return true
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443,
+              let host = components.host?.lowercased()
+        else { return false }
+        switch host {
+        case "objects.githubusercontent.com",
+             "objects-origin.githubusercontent.com",
+             "release-assets.githubusercontent.com",
+             "github-releases.githubusercontent.com":
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func releasePathComponents(_ url: URL, repositoryPath: String) -> [String]? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme?.lowercased() == "https",

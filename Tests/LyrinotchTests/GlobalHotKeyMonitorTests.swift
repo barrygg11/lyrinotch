@@ -56,7 +56,9 @@ final class GlobalHotKeyMonitorTests: XCTestCase {
         monitor.start()
         XCTAssertFalse(monitor.isRegistered)
         XCTAssertTrue(backend.registerAttempts.isEmpty)
-        XCTAssertTrue(GlobalHotKeyAction.allCases.allSatisfy { monitor.state(for: $0) == .failed })
+        for action in GlobalHotKeyAction.allCases {
+            XCTAssertEqual(monitor.state(for: action), HotKeyBindings.default[action] == nil ? .disabled : .failed)
+        }
         backend.failHandler = false
         monitor.start()
         XCTAssertTrue(monitor.isRegistered)
@@ -129,10 +131,33 @@ final class GlobalHotKeyMonitorTests: XCTestCase {
         monitor.stop()
     }
 
-    func testMappingsRemainUnchanged() {
-        XCTAssertEqual(GlobalHotKeyAction.allCases.map(\.rawValue), [1, 2, 3, 4])
-        XCTAssertEqual(GlobalHotKeyAction.allCases.map(\.shortcut), ["⌘⇧L", "⌘⇧E", "⌘⇧]", "⌘⇧["])
-        XCTAssertEqual(GlobalHotKeyAction.allCases.map(\.keyCode), [UInt32(kVK_ANSI_L), UInt32(kVK_ANSI_E), UInt32(kVK_ANSI_RightBracket), UInt32(kVK_ANSI_LeftBracket)])
+    func testExistingDefaultMappingsRemainUnchanged() {
+        let enabled = GlobalHotKeyAction.allCases.filter { HotKeyBindings.default[$0] != nil }
+        XCTAssertEqual(enabled.map(\.rawValue), [1, 2, 3, 4])
+        XCTAssertEqual(enabled.map(\.shortcut), ["⌘⇧L", "⌘⇧E", "⌘⇧]", "⌘⇧["])
+        XCTAssertEqual(enabled.map(\.keyCode), [UInt32(kVK_ANSI_L), UInt32(kVK_ANSI_E), UInt32(kVK_ANSI_RightBracket), UInt32(kVK_ANSI_LeftBracket)])
+    }
+
+    @MainActor
+    func testDesktopActionsAreOptInAndDispatchIndependently() throws {
+        let monitor = GlobalHotKeyMonitor(backend: HotKeyTestBackend())
+        var actions = [String]()
+        monitor.onToggleDesktopLyrics = { actions.append("show") }
+        monitor.onToggleDesktopLock = { actions.append("lock") }
+        var bindings = try JSONDecoder().decode(HotKeyBindings.self, from: Data("{}".utf8))
+        monitor.start(bindings: bindings)
+        defer { monitor.stop() }
+        for action in [GlobalHotKeyAction.toggleDesktopLyrics, .toggleDesktopLock] {
+            XCTAssertNil(bindings[action])
+            monitor.handleHotKeyID(action.id)
+            bindings[action] = action.defaultShortcut
+        }
+        XCTAssertTrue(actions.isEmpty)
+        let encoded = try JSONEncoder().encode(bindings)
+        monitor.start(bindings: try JSONDecoder().decode(HotKeyBindings.self, from: encoded))
+        monitor.handleHotKeyID(5)
+        monitor.handleHotKeyID(6)
+        XCTAssertEqual(actions, ["show", "lock"])
     }
 }
 

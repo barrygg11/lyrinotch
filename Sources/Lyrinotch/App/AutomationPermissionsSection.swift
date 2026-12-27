@@ -12,24 +12,25 @@ struct AutomationPermissionsSection: View {
     }
 
     var body: some View {
-        Section(L10n.t("section.permissions")) {
+        SettingsSection(L10n.t("section.permissions")) {
             Text(L10n.t("help.permissions"))
-                .font(.caption)
+                .font(SettingsTheme.detail)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             permissionRow(target: .appleMusic)
             permissionRow(target: .spotify)
         }
+        .id("section.permissions")
 
-        Section(L10n.t("section.maintenance")) {
+        SettingsSection(L10n.t("section.maintenance")) {
             HStack {
                 Button {
                     Task { await permissions.verifyAll() }
                 } label: {
                     Label(L10n.t("button.check_all_permissions"), systemImage: "checkmark.shield")
                 }
-                .font(.caption)
+                .font(SettingsTheme.detail)
                 .disabled(permissions.isCheckingAny)
 
                 Spacer()
@@ -37,34 +38,34 @@ struct AutomationPermissionsSection: View {
                 Button(action: AutomationPermissionHelper.openSystemAutomationSettings) {
                     Label(L10n.t("button.open_automation_settings"), systemImage: "gearshape")
                 }
-                .font(.caption)
+                .font(SettingsTheme.detail)
             }
             .padding(.top, 2)
 
             if let errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(SettingsTheme.detail)
+                    .foregroundStyle(SettingsTheme.error)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
         }
+        .id("section.maintenance")
         .task {
             await permissions.refreshPassive()
         }
     }
 
     private func permissionRow(target: TargetPlayerApp) -> some View {
-        HStack {
+        SettingsRow {
             Text(target.displayName)
-            Spacer()
-
+        } control: {
             if permissions.isChecking(target) {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.small)
                     Text(L10n.t("permission.checking"))
-                        .font(.caption)
+                        .font(SettingsTheme.detail)
                         .foregroundStyle(.secondary)
                 }
             } else {
@@ -78,12 +79,12 @@ struct AutomationPermissionsSection: View {
     private func permissionStatusRow(target: TargetPlayerApp) -> some View {
         switch permissions.status(for: target) {
             case .authorized:
-                statusLabel("permission.authorized", icon: "checkmark.circle.fill", color: .green)
+                statusLabel("permission.authorized", icon: "checkmark.circle.fill", color: SettingsTheme.success)
             case .denied:
                 statusActionRow(
                     key: "permission.denied",
                     icon: "xmark.circle.fill",
-                    color: .red,
+                    color: SettingsTheme.error,
                     buttonKey: "button.open_automation_settings",
                     action: AutomationPermissionHelper.openSystemAutomationSettings
                 )
@@ -91,7 +92,7 @@ struct AutomationPermissionsSection: View {
                 statusActionRow(
                     key: "permission.not_determined",
                     icon: "questionmark.circle.fill",
-                    color: .orange,
+                    color: SettingsTheme.warning,
                     buttonKey: "button.request_permission",
                     prominent: true
                 ) { request(target) }
@@ -113,7 +114,7 @@ struct AutomationPermissionsSection: View {
                 statusActionRow(
                     key: "permission.timed_out",
                     icon: "clock.badge.exclamationmark",
-                    color: .orange,
+                    color: SettingsTheme.warning,
                     buttonKey: "button.check_permission"
                 ) { request(target) }
         }
@@ -121,7 +122,7 @@ struct AutomationPermissionsSection: View {
 
     private func statusLabel(_ key: String, icon: String, color: Color) -> some View {
         Label(L10n.t(key), systemImage: icon)
-            .font(.caption)
+            .font(SettingsTheme.detail)
             .foregroundStyle(color)
     }
 

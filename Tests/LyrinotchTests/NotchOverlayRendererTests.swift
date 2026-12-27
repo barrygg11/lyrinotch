@@ -4,6 +4,27 @@ import XCTest
 
 final class NotchOverlayRendererTests: XCTestCase {
     @MainActor
+    func testCollapsedRendersOnlyChangedWordsAndThemeEvenWhenSeekingBackwards() {
+        var content = makeContent(position: 0, style: .notchIsland)
+        content.lines = LRCParser.parse("[00:00]A<00:01>B<00:02>C")
+        content.lyricsAvailability = .synced
+        let state = NotchOverlayViewState(content: content)
+        for position in [0.25, 0.5, 1, 1.25, 2, 2.1, 1.5] {
+            content.position = position
+            state.update(content)
+        }
+        XCTAssertEqual(state.publicationCount, 3)
+        content.appearance.theme = .dusk
+        state.update(content)
+        XCTAssertEqual(state.publicationCount, 4)
+        content.appearance.highlightsWords = false
+        state.update(content)
+        content.position = 2.5
+        state.update(content)
+        XCTAssertEqual(state.publicationCount, 5)
+    }
+
+    @MainActor
     func testCollapsedIgnoresPollPositionButPublishesLyricsCountdownAndExpansion() {
         var content = makeContent(position: 0, style: .notchIsland)
         content.track.isPlaying = true

@@ -19,11 +19,6 @@ public actor LyricsService {
         var accessOrdinal: UInt64
     }
 
-    private struct CacheGeneration: Equatable, Sendable {
-        var global: UInt64
-        var track: UInt64
-    }
-
     private enum SearchProviderResult: Sendable {
         case success([LyricsSearchHit])
         case failure(String)
@@ -50,8 +45,7 @@ public actor LyricsService {
     private let maximumCacheEntries: Int
     private var cache: [TrackIdentity: CacheEntry] = [:]
     private var inFlight: [TrackIdentity: Task<LyricsSnapshot, Never>] = [:]
-    private var globalCacheGeneration: UInt64 = 0
-    private var trackCacheGenerations: [TrackIdentity: UInt64] = [:]
+    private var evictionGeneration: UInt64 = 0
     private var cacheAccessOrdinal: UInt64 = 0
 
     public init(
@@ -103,25 +97,28 @@ public actor LyricsService {
     }
 
     public func setPlayerSource(_ source: MusicPlayerSource?) {
-        guard playerSource != source else { return }
+        // Only a fallback for callers without a source on their Track. The
+        // identity already separates catalogs, even across an idle interval.
         self.playerSource = source
-        invalidateCache()
     }
 
     /// Full lyrics snapshot (cached per track identity).
     public func snapshot(for track: Track) async -> LyricsSnapshot {
-        let name = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !artist.isEmpty else {
+        let requestSource = track.source ?? playerSource
+        let identity = TrackIdentity(track: track, source: requestSource)
+        // A local track can have a stable player ID or title without an artist.
+        // Never let an unidentified player sample claim a legacy pin.
+        if case let .metadata(_, title, _, _) = identity.basis, title.isEmpty {
             return .skipped
         }
-
-        let requestSource = playerSource
         if let pinned = pinnedLyricsStore.snapshot(for: track, source: requestSource) {
-            return Self.applyTimelineAlignment(pinned, track: track)
+            return pinned
         }
 
-        let identity = TrackIdentity(track: track, source: requestSource)
+        let name = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !artist.isEmpty else { return .skipped }
+
         if var cached = cache[identity] {
             if cached.expiresAt.map({ $0 > now() }) ?? true {
                 cached.accessOrdinal = nextCacheAccessOrdinal()
@@ -132,10 +129,7 @@ public actor LyricsService {
         }
         if let task = inFlight[identity] {
             let result = await task.value
-            if let pinned = pinnedLyricsStore.snapshot(for: track, source: requestSource) {
-                return Self.applyTimelineAlignment(pinned, track: track)
-            }
-            return result
+            return pinnedLyricsStore.snapshot(for: track, source: requestSource) ?? result
         }
 
         let fetcher: any LyricsFetching = overrideFetcher ?? CompositeLyricsFetcher(
@@ -144,9 +138,9 @@ public actor LyricsService {
             appleMusic: appleMusic,
             netEase: netEase,
             lyricsOvh: lyricsOvh,
-            playerSource: playerSource
+            playerSource: requestSource
         )
-        let generation = cacheGeneration(for: identity)
+        let eviction = evictionGeneration
         let task = Task {
             do {
                 let result = try await fetcher.fetch(for: track)
@@ -160,8 +154,13 @@ public actor LyricsService {
         }
         inFlight[identity] = task
         let result = await task.value
-        if generation == cacheGeneration(for: identity) {
+        // The task itself identifies this flight. A cancelled provider may
+        // still return after its replacement has started or even finished.
+        if inFlight[identity] == task {
             inFlight[identity] = nil
+            // Allow a lookup that predates a cache-only clear to finish
+            // displaying its lyrics, without repopulating the cache.
+            guard eviction == evictionGeneration else { return result }
             cache[identity] = CacheEntry(
                 snapshot: result,
                 expiresAt: expiryDate(for: result),
@@ -174,14 +173,11 @@ public actor LyricsService {
         // A same-track manual selection may supersede this request while its
         // provider is suspended. Return the winning pinned timeline to the
         // original caller instead of surfacing the canceled provider result.
-        if let pinned = pinnedLyricsStore.snapshot(for: track, source: requestSource) {
-            return Self.applyTimelineAlignment(pinned, track: track)
-        }
-        return result
+        return pinnedLyricsStore.snapshot(for: track, source: requestSource) ?? result
     }
 
     /// Compress an LRC only when its timestamps extend beyond the track.
-    private static func applyTimelineAlignment(_ snap: LyricsSnapshot, track: Track) -> LyricsSnapshot {
+    package static func applyTimelineAlignment(_ snap: LyricsSnapshot, track: Track) -> LyricsSnapshot {
         guard snap.availability == .synced, !snap.lines.isEmpty else { return snap }
         let aligned = LyricTimelineAligner.align(
             lines: snap.lines,
@@ -288,9 +284,8 @@ public actor LyricsService {
         to track: Track,
         source: MusicPlayerSource?
     ) -> LyricsSnapshot {
-        var selected = hit.snapshot
-        selected.selectionReason = .manuallySelected
-        return applyManuallySelectedSnapshot(selected, to: track, source: source)
+        let aligned = Self.applyTimelineAlignment(hit.snapshot, track: track)
+        return apply(manualSnapshot: aligned, to: track, source: source)
     }
 
     /// Pin a validated local LRC import for this track without querying providers.
@@ -305,12 +300,13 @@ public actor LyricsService {
         to track: Track,
         source: MusicPlayerSource?
     ) -> LyricsSnapshot {
-        var selected = importedLRC.snapshot
-        selected.selectionReason = .manuallySelected
-        return applyManuallySelectedSnapshot(selected, to: track, source: source)
+        let aligned = Self.applyTimelineAlignment(importedLRC.snapshot, track: track)
+        return apply(manualSnapshot: aligned, to: track, source: source)
     }
 
-    /// Pin a locally authored timeline such as Tap Sync output.
+    /// Pin the exact timeline from Tap Sync or version history. Only raw
+    /// provider results and imports need duration alignment. Applying it again
+    /// can compress a timeline a second time when the scale was clamped.
     @discardableResult
     public func apply(manualSnapshot: LyricsSnapshot, to track: Track) -> LyricsSnapshot {
         apply(manualSnapshot: manualSnapshot, to: track, source: playerSource)
@@ -322,17 +318,8 @@ public actor LyricsService {
         to track: Track,
         source: MusicPlayerSource?
     ) -> LyricsSnapshot {
-        var selected = manualSnapshot
-        selected.selectionReason = .manuallySelected
-        return applyManuallySelectedSnapshot(selected, to: track, source: source)
-    }
-
-    private func applyManuallySelectedSnapshot(
-        _ selected: LyricsSnapshot,
-        to track: Track,
-        source: MusicPlayerSource?
-    ) -> LyricsSnapshot {
-        let applied = Self.applyTimelineAlignment(selected, track: track)
+        var applied = manualSnapshot
+        applied.selectionReason = .manuallySelected
 
         // A canceled caller must not cross this actor boundary and recreate a
         // local pin after a newer manual operation or Clear Data action.
@@ -341,17 +328,23 @@ public actor LyricsService {
         let identity = TrackIdentity(track: track, source: source)
         invalidateCache(for: identity)
         pinnedLyricsStore.set(applied, for: track, source: identity.source)
-        cache[identity] = CacheEntry(
-            snapshot: applied,
-            expiresAt: nil,
-            accessOrdinal: nextCacheAccessOrdinal()
-        )
-        trimCacheIfNeeded()
         return applied
+    }
+
+    /// Refresh one lookup without evicting other songs or their pending work.
+    /// A manual pin remains the authoritative timeline until explicitly removed.
+    public func clearCache(for track: Track) {
+        invalidateCache(for: TrackIdentity(track: track, source: playerSource))
     }
 
     public func clearCache() {
         invalidateCache()
+    }
+
+    /// Evict completed lookups without cancelling the current song's request.
+    public func clearCachedResults() {
+        evictionGeneration &+= 1
+        cache.removeAll()
     }
 
     /// Removes lyrics that the user explicitly pinned and clears memory cache.
@@ -371,7 +364,7 @@ public actor LyricsService {
         source: MusicPlayerSource?
     ) {
         pinnedLyricsStore.remove(for: track, source: source)
-        cache[TrackIdentity(track: track, source: source)] = nil
+        invalidateCache(for: TrackIdentity(track: track, source: source))
     }
 
     private func expiryDate(for snapshot: LyricsSnapshot) -> Date? {
@@ -390,8 +383,6 @@ public actor LyricsService {
     }
 
     private func invalidateCache() {
-        globalCacheGeneration &+= 1
-        trackCacheGenerations.removeAll(keepingCapacity: true)
         cache.removeAll()
         for task in inFlight.values {
             task.cancel()
@@ -400,16 +391,8 @@ public actor LyricsService {
     }
 
     private func invalidateCache(for identity: TrackIdentity) {
-        trackCacheGenerations[identity, default: 0] &+= 1
         cache[identity] = nil
         inFlight.removeValue(forKey: identity)?.cancel()
-    }
-
-    private func cacheGeneration(for identity: TrackIdentity) -> CacheGeneration {
-        CacheGeneration(
-            global: globalCacheGeneration,
-            track: trackCacheGenerations[identity] ?? 0
-        )
     }
 
     private func nextCacheAccessOrdinal() -> UInt64 {

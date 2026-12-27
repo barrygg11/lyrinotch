@@ -4,7 +4,7 @@ import Foundation
 import LyrinotchCore
 
 /// Thread-safe hop energy collector shared with the audio render callback.
-private final class AudioEnergyBuffer: @unchecked Sendable {
+final class AudioEnergyBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var energy: [Float]
     private var energyCount = 0
@@ -181,178 +181,46 @@ enum LyricCalibrationTimeline {
     }
 }
 
-/// Listens on the microphone for a short window and aligns LRC onsets with audio onsets.
-///
-/// Works best when Spotify/Music plays through **speakers** (mic must hear the mix).
-/// Headphones without bleed usually yield low confidence → skipped (not a hard failure).
+/// Isolate the live input so waiting for lyrics, cancellation, and permission
+/// checks never need to create an engine or touch its input node.
 @MainActor
-final class LyricOffsetCalibrator: NSObject {
-    enum State: Equatable {
-        case idle
-        case requestingPermission
-        case waitingForLyrics
-        case listening(progress: Double)
-        case succeeded(offset: Double, confidence: Double)
-        case failed(String)
-        case skipped(String)
-    }
+protocol CalibrationAudioInput: AnyObject {
+    var isRunning: Bool { get }
+    func start(duration: TimeInterval, isRouteCurrent: () -> Bool) throws -> (AudioEnergyBuffer, TimeInterval)
+    func stop()
+}
 
-    private(set) var state: State = .idle
-    var onStateChange: ((State) -> Void)?
+private enum CalibrationInputError: Error {
+    case unavailable, routeChanged
+}
 
-    private let audioEngine = AVAudioEngine()
-    /// Replaced for every capture so an in-flight callback from a removed tap
-    /// can only mutate its retired collector, never the next track's samples.
-    private var energyBuffer: AudioEnergyBuffer?
-    private var hopSeconds: Double = 0.02
-    private var envelopeStartPlayback: TimeInterval = 0
-    private var playbackAnchorPosition: TimeInterval = 0
-    private var playbackAnchorHostTime: UInt64 = 0
-    private var currentTotalOffset: TimeInterval = 0
-    private var playbackContinuity: LyricCalibrationPlaybackContinuity?
-    private var lyricTimes: [TimeInterval] = []
-    private var positionProvider: (() -> TimeInterval)?
-    private var isPlayingProvider: (() -> Bool)?
-    private var stopTask: Task<Void, Never>?
-    private var resetStateTask: Task<Void, Never>?
-    private var targetDuration: TimeInterval = 14
-    private var samplesPerHop = 0
-    /// Invalidates delayed microphone-permission callbacks from an older track.
-    private var generation: UInt64 = 0
+@MainActor
+private final class MicrophoneCalibrationInput: CalibrationAudioInput {
+    private var engine: AVAudioEngine?
+    var isRunning: Bool { engine?.isRunning == true }
 
-    func stop() {
-        generation &+= 1
-        stopTask?.cancel()
-        stopTask = nil
-        resetStateTask?.cancel()
-        resetStateTask = nil
-        tearDownEngine()
-        energyBuffer = nil
-        switch state {
-        case .listening, .waitingForLyrics, .requestingPermission:
-            state = .idle
-            onStateChange?(state)
-        default:
-            break
-        }
-    }
-
-    /// Begin a calibration pass (may wait until enough lyric lines enter the window).
-    func start(
-        lyricTimes: [TimeInterval],
-        position: @escaping () -> TimeInterval,
-        isPlaying: @escaping () -> Bool,
-        duration: TimeInterval = 14,
-        currentTotalOffset: TimeInterval = 0
-    ) {
-        stop()
-        let startGeneration = generation
-        let times = LyricOffsetAligner.distinctSingingPointTimes(from: lyricTimes)
-        guard times.count >= 3 else {
-            finish(.skipped(L10n.t("offset_cal.too_few_timed_lines", times.count)))
-            return
-        }
-        guard isPlaying() else {
-            finish(.skipped(L10n.t("offset_cal.skip_paused")))
-            return
-        }
-        guard currentTotalOffset.isFinite else {
-            finish(.skipped(L10n.t("offset_cal.skip_low_confidence")))
-            return
-        }
-
-        self.lyricTimes = times
-        self.positionProvider = position
-        self.isPlayingProvider = isPlaying
-        self.targetDuration = min(18, max(10, duration))
-        self.currentTotalOffset = currentTotalOffset
-
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            waitThenListen()
-        case .notDetermined:
-            state = .requestingPermission
-            onStateChange?(state)
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                Task { @MainActor in
-                    guard let self,
-                          self.generation == startGeneration,
-                          self.state == .requestingPermission
-                    else { return }
-                    if granted {
-                        self.waitThenListen()
-                    } else {
-                        self.finish(.failed(L10n.t("offset_cal.mic_denied")))
-                    }
-                }
-            }
-        default:
-            finish(.failed(L10n.t("offset_cal.mic_denied")))
-        }
-    }
-
-    // MARK: - Private
-
-    private func waitThenListen() {
-        state = .waitingForLyrics
-        onStateChange?(state)
-
-        stopTask = Task { [weak self] in
-            guard let self else { return }
-            for _ in 0..<90 {
-                guard !Task.isCancelled else { return }
-                guard self.isPlayingProvider?() != false else {
-                    self.finish(.skipped(L10n.t("offset_cal.skip_paused")))
-                    return
-                }
-                let pos = self.positionProvider?() ?? 0
-                let count = LyricOffsetAligner.lyricCount(
-                    inPlaybackWindow: LyricCalibrationTimeline.adjustedPosition(
-                        playbackPosition: pos,
-                        currentTotalOffset: self.currentTotalOffset
-                    ),
-                    duration: self.targetDuration,
-                    lyricTimes: self.lyricTimes
-                )
-                if count >= 3 {
-                    self.beginListening()
-                    return
-                }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-            }
-            self.finish(.skipped(L10n.t("offset_cal.sparse_window")))
-        }
-    }
-
-    private func beginListening() {
-        stopTask?.cancel()
-        stopTask = nil
-
+    func start(duration: TimeInterval, isRouteCurrent: () -> Bool) throws -> (AudioEnergyBuffer, TimeInterval) {
+        let audioEngine = AVAudioEngine()
         let input = audioEngine.inputNode
         audioEngine.prepare()
         // A tap on AVAudioEngine's input node observes its output bus. Apple's
         // documented input-node tap pattern therefore uses outputFormat.
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            finish(.failed(L10n.t("offset_cal.audio_unavailable")))
-            return
+            throw CalibrationInputError.unavailable
         }
 
-        hopSeconds = 0.02
-        samplesPerHop = max(64, Int((format.sampleRate * hopSeconds).rounded()))
-        hopSeconds = Double(samplesPerHop) / format.sampleRate
-
-        let hop = samplesPerHop
+        let hop = max(64, Int((format.sampleRate * 0.02).rounded()))
+        let hopSeconds = Double(hop) / format.sampleRate
         let capacity = max(
             1,
-            Int(ceil((targetDuration + 2) / hopSeconds))
+            Int(ceil((duration + 2) / hopSeconds))
         )
         let collector = AudioEnergyBuffer(capacity: capacity)
-        energyBuffer = collector
-        input.removeTap(onBus: 0)
         // AVAudioEngine documents tap buffers in the 100–400 ms range. Hop
         // accumulation remains 20 ms, independent of this callback cadence.
         let tapFrames = max(hop * 2, Int((format.sampleRate * 0.1).rounded()))
+        guard isRouteCurrent() else { throw CalibrationInputError.routeChanged }
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(tapFrames), format: format) {
             pcm, when in
             guard let channels = pcm.floatChannelData else { return }
@@ -369,8 +237,247 @@ final class LyricOffsetCalibrator: NSObject {
             )
         }
 
+        engine = audioEngine
+        guard isRouteCurrent() else { throw CalibrationInputError.routeChanged }
+        try audioEngine.start()
+        return (collector, hopSeconds)
+    }
+
+    func stop() {
+        guard let engine else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        self.engine = nil
+    }
+}
+
+/// Allows calibration consent and retry behavior to be tested without audio input.
+@MainActor
+protocol LyricOffsetCalibrating: AnyObject {
+    var state: LyricOffsetCalibrator.State { get }
+    var microphoneAccessDenied: Bool { get }
+    var onStateChange: ((LyricOffsetCalibrator.State) -> Void)? { get set }
+    func start(
+        lyricTimes: [TimeInterval],
+        position: @escaping () -> TimeInterval,
+        isPlaying: @escaping () -> Bool,
+        isRouteCurrent: @escaping () -> Bool,
+        duration: TimeInterval,
+        currentTotalOffset: TimeInterval
+    )
+    func stop()
+}
+
+/// Listens on the microphone for a short window and aligns LRC onsets with audio onsets.
+///
+/// Works best when Spotify/Music plays through **speakers** (mic must hear the mix).
+/// A device change invalidates this pass, including a pending authorization.
+@MainActor
+final class LyricOffsetCalibrator: NSObject, LyricOffsetCalibrating {
+    enum State: Equatable {
+        case idle
+        case requestingPermission
+        case waitingForLyrics
+        case listening(progress: Double)
+        case succeeded(offset: Double, confidence: Double)
+        case paused
+        case permissionDenied
+        case routeChanged
+        case failed(String)
+        case skipped(String)
+    }
+
+    private(set) var state: State = .idle
+    var onStateChange: ((State) -> Void)?
+
+    private let audioInput: any CalibrationAudioInput
+    private let authorizationStatus: () -> AVAuthorizationStatus
+    static let maximumWindowWaits = 90
+    private let waitForNextWindow: @MainActor () async throws -> Void
+    private var isRouteCurrent: () -> Bool = { false }
+
+    init(
+        audioInput: (any CalibrationAudioInput)? = nil,
+        authorizationStatus: @escaping () -> AVAuthorizationStatus = {
+            AVCaptureDevice.authorizationStatus(for: .audio)
+        },
+        waitForNextWindow: @escaping @MainActor () async throws -> Void = {
+            try await Task.sleep(for: .milliseconds(500))
+        }
+    ) {
+        self.audioInput = audioInput ?? MicrophoneCalibrationInput()
+        self.authorizationStatus = authorizationStatus
+        self.waitForNextWindow = waitForNextWindow
+        super.init()
+    }
+
+    var microphoneAccessDenied: Bool {
+        switch authorizationStatus() {
+        case .denied, .restricted: true
+        default: false
+        }
+    }
+
+    /// Replaced for every capture so an in-flight callback from a removed tap
+    /// can only mutate its retired collector, never the next track's samples.
+    private var energyBuffer: AudioEnergyBuffer?
+    private var hopSeconds: Double = 0.02
+    private var envelopeStartPlayback: TimeInterval = 0
+    private var playbackAnchorPosition: TimeInterval = 0
+    private var playbackAnchorHostTime: UInt64 = 0
+    private var currentTotalOffset: TimeInterval = 0
+    private var playbackContinuity: LyricCalibrationPlaybackContinuity?
+    private var lyricTimes: [TimeInterval] = []
+    private var positionProvider: (() -> TimeInterval)?
+    private var isPlayingProvider: (() -> Bool)?
+    private var stopTask: Task<Void, Never>?
+    private var resetStateTask: Task<Void, Never>?
+    private var targetDuration: TimeInterval = 14
+    /// A cancelled pass must never finish or tear down its replacement.
+    private var generation: UInt64 = 0
+
+    func stop() {
+        generation &+= 1
+        stopTask?.cancel()
+        stopTask = nil
+        resetStateTask?.cancel()
+        resetStateTask = nil
+        audioInput.stop()
+        energyBuffer = nil
+        switch state {
+        case .listening, .waitingForLyrics, .requestingPermission:
+            state = .idle
+            onStateChange?(state)
+        default:
+            break
+        }
+    }
+
+    /// Begin a calibration pass (may wait until enough lyric lines enter the window).
+    func start(
+        lyricTimes: [TimeInterval],
+        position: @escaping () -> TimeInterval,
+        isPlaying: @escaping () -> Bool,
+        isRouteCurrent: @escaping () -> Bool,
+        duration: TimeInterval = 14,
+        currentTotalOffset: TimeInterval = 0
+    ) {
+        stop()
+        let startGeneration = generation
+        let times = LyricOffsetAligner.distinctSingingPointTimes(from: lyricTimes)
+        guard times.count >= 3 else {
+            finish(.skipped(L10n.t("offset_cal.too_few_timed_lines", times.count)))
+            return
+        }
+        guard isPlaying() else {
+            finish(.paused)
+            return
+        }
+        guard currentTotalOffset.isFinite else {
+            finish(.skipped(L10n.t("offset_cal.skip_low_confidence")))
+            return
+        }
+
+        self.lyricTimes = times
+        self.positionProvider = position
+        self.isPlayingProvider = isPlaying
+        self.isRouteCurrent = isRouteCurrent
+        self.targetDuration = min(18, max(10, duration))
+        self.currentTotalOffset = currentTotalOffset
+
+        guard isRouteCurrent() else {
+            finish(.routeChanged)
+            return
+        }
+        switch authorizationStatus() {
+        case .authorized:
+            waitThenListen()
+        case .notDetermined:
+            state = .requestingPermission
+            onStateChange?(state)
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                Task { @MainActor in
+                    guard let self,
+                          self.generation == startGeneration,
+                          self.state == .requestingPermission
+                    else { return }
+                    if granted {
+                        self.waitThenListen()
+                    } else {
+                        self.finish(.permissionDenied)
+                    }
+                }
+            }
+        default:
+            finish(.permissionDenied)
+        }
+    }
+
+    // MARK: - Private
+
+    private func canContinueCapture(for pass: UInt64) -> Bool {
+        guard !Task.isCancelled, generation == pass else { return false }
+        guard isPlayingProvider?() == true else {
+            finish(.paused)
+            return false
+        }
+        guard isRouteCurrent() else {
+            finish(.routeChanged)
+            return false
+        }
+        guard authorizationStatus() == .authorized else {
+            finish(.permissionDenied)
+            return false
+        }
+        return true
+    }
+
+    private func waitThenListen() {
+        let pass = generation
+        state = .waitingForLyrics
+        onStateChange?(state)
+        guard generation == pass else { return }
+
+        stopTask = Task { [weak self] in
+            guard let self else { return }
+            for _ in 0..<Self.maximumWindowWaits {
+                guard self.canContinueCapture(for: pass) else { return }
+                let pos = self.positionProvider?() ?? 0
+                let count = LyricOffsetAligner.lyricCount(
+                    inPlaybackWindow: LyricCalibrationTimeline.adjustedPosition(
+                        playbackPosition: pos,
+                        currentTotalOffset: self.currentTotalOffset
+                    ),
+                    duration: self.targetDuration,
+                    lyricTimes: self.lyricTimes
+                )
+                if count >= 3 {
+                    self.beginListening(for: pass)
+                    return
+                }
+                do {
+                    try await self.waitForNextWindow()
+                } catch {
+                    return
+                }
+            }
+            // A cancellation can also race a successful final wake-up.
+            guard self.canContinueCapture(for: pass), self.state == .waitingForLyrics else { return }
+            self.finish(.skipped(L10n.t("offset_cal.sparse_window")))
+        }
+    }
+
+    private func beginListening(for pass: UInt64) {
+        guard canContinueCapture(for: pass) else { return }
+        stopTask = nil
+
         do {
-            try audioEngine.start()
+            (energyBuffer, hopSeconds) = try audioInput.start(
+                duration: targetDuration, isRouteCurrent: isRouteCurrent
+            )
+        } catch CalibrationInputError.routeChanged {
+            finish(.routeChanged)
+            return
         } catch {
             finish(.failed(L10n.t("offset_cal.audio_unavailable")))
             return
@@ -387,21 +494,18 @@ final class LyricOffsetCalibrator: NSObject {
 
         state = .listening(progress: 0)
         onStateChange?(state)
+        guard generation == pass else { return }
 
         stopTask = Task { [weak self] in
             guard let self else { return }
             let steps = Int(self.targetDuration * 10)
             for i in 0..<steps {
                 try? await Task.sleep(nanoseconds: 100_000_000)
-                guard !Task.isCancelled else { return }
+                guard self.canContinueCapture(for: pass) else { return }
                 // Route/sample-rate changes stop AVAudioEngine. Never analyze a
                 // truncated capture as though it represented the full window.
-                guard self.audioEngine.isRunning else {
+                guard self.audioInput.isRunning else {
                     self.finish(.skipped(L10n.t("offset_cal.audio_unavailable")))
-                    return
-                }
-                if self.isPlayingProvider?() == false {
-                    self.finish(.skipped(L10n.t("offset_cal.skip_paused")))
                     return
                 }
                 guard let position = self.positionProvider?() else {
@@ -423,6 +527,7 @@ final class LyricOffsetCalibrator: NSObject {
                 self.state = .listening(progress: p)
                 self.onStateChange?(self.state)
             }
+            guard self.canContinueCapture(for: pass) else { return }
             self.completeAnalysis()
         }
     }
@@ -432,7 +537,7 @@ final class LyricOffsetCalibrator: NSObject {
             finish(.failed(L10n.t("offset_cal.audio_unavailable")))
             return
         }
-        tearDownEngine()
+        audioInput.stop()
 
         let capture = collector.snapshot()
         energyBuffer = nil
@@ -471,26 +576,18 @@ final class LyricOffsetCalibrator: NSObject {
         finish(.succeeded(offset: result.offset, confidence: max(result.confidence, 0.25)))
     }
 
-    private func tearDownEngine() {
-        if audioEngine.isRunning {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            audioEngine.stop()
-        } else {
-            audioEngine.inputNode.removeTap(onBus: 0)
-        }
-    }
-
     private func finish(_ newState: State) {
+        let finishGeneration = generation
         stopTask?.cancel()
         stopTask = nil
-        tearDownEngine()
+        audioInput.stop()
         energyBuffer = nil
         state = newState
         onStateChange?(state)
+        guard generation == finishGeneration else { return }
         switch newState {
-        case .succeeded, .failed, .skipped:
+        case .succeeded, .paused, .permissionDenied, .routeChanged, .failed, .skipped:
             resetStateTask?.cancel()
-            let finishGeneration = generation
             resetStateTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self,

@@ -35,6 +35,20 @@ final class UpdateAppValidatorTests: XCTestCase {
         // Control: valid signature integrity alone must not imply trusted identity.
         XCTAssertEqual(SecStaticCodeCheckValidity(try XCTUnwrap(staticCode), [], nil), errSecSuccess)
         XCTAssertNotNil(UpdateAppValidator.signatureError(at: code, bundleIdentifier: identifier, teamIdentifier: team))
+        XCTAssertNotNil(UpdateAppValidator.diskImageSignatureError(at: code, teamIdentifier: team))
+    }
+
+    func testDiskImageRequirementCompilesAndRejectsInvalidTeamIdentifiers() throws {
+        XCTAssertNotNil(UpdateAppValidator.diskImageRequirement(teamIdentifier: team))
+        for invalid in ["", "SHORT", "abc1234567", "ABC123456\" or true", "ＡBC1234567"] {
+            XCTAssertNil(UpdateAppValidator.diskImageRequirement(teamIdentifier: invalid))
+        }
+
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let unsigned = root.appendingPathComponent("unsigned.dmg")
+        try Data("not-a-signed-dmg".utf8).write(to: unsigned)
+        XCTAssertNotNil(UpdateAppValidator.diskImageSignatureError(at: unsigned, teamIdentifier: team))
     }
 
     func testAcceptsDeveloperIDFixtureAndRejectsWrongIdentityAndTampering() throws {
